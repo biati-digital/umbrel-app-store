@@ -1,0 +1,51 @@
+version: "3.7"
+
+x-scheduled-image: &scheduled-image ghcr.io/biati-digital/scheduled:0.1.4@sha256:30ddac37b25672041cc467980cd359793a19672ce256d2d801a470c981440d13
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: biati-scheduled_server_1
+      APP_PORT: 47821
+    networks: [default, scheduled_private]
+
+  # Bind mounts can be created by the host with a different owner.
+  prepare-storage:
+    image: *scheduled-image
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    security_opt: [no-new-privileges:true]
+    command: ["install", "-d", "-m", "0700", "-o", "1000", "-g", "1000", "/data", "/secrets"]
+    volumes:
+      - ${APP_DATA_DIR}/data/db:/data
+      - ${APP_DATA_DIR}/data/secrets:/secrets
+
+  server:
+    image: *scheduled-image
+    user: "1000:1000"
+    init: true
+    restart: on-failure
+    depends_on:
+      prepare-storage:
+        condition: service_completed_successfully
+    environment:
+      ACCESS_MODE: proxy
+      UMBREL_PROXY_HOST: biati-scheduled_app_proxy_1
+    networks: [scheduled_private]
+    volumes:
+      - ${APP_DATA_DIR}/data/db:/data
+      - ${APP_DATA_DIR}/data/secrets:/secrets
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:47821/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+
+# The legacy Umbrel app_proxy container connects via the private app network.
+networks:
+  scheduled_private:
+    driver: bridge

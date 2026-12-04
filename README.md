@@ -15,3 +15,20 @@ This repository is a template to create an Umbrel Community App Store. These add
 
 
 https://user-images.githubusercontent.com/10330103/197889452-e5cd7e96-3233-4a09-b475-94b754adc7a3.mp4
+
+## Scheduled
+
+Scheduled delivers synchronized IMAP drafts at the time you choose. Add this
+repository as a Community App Store, install Scheduled, and open it from the
+Umbrel dashboard. Keep Umbrel login enabled.
+
+On umbrelOS 1.7.3, the native app proxy listens over HTTP at
+`http://umbrel.local:37821`. For credentials and the Apple Mail companion,
+use a separately configured HTTPS endpoint that preserves Umbrel authentication
+and has a certificate trusted by your Mac. This release uses the legacy
+app proxy in umbrelOS 1.7.3.
+
+The app starts suspended with live delivery disabled. When moving from a
+standalone installation, preserve both `scheduler.sqlite` and `master.key`
+and stop the old instance before starting the new one with its data. Uninstalling
+Scheduled removes the app's data from Umbrel.
