@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!scheduler.py
+!app.py
+!index.html
+!mail.html

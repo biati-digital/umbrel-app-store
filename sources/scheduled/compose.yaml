@@ -1,0 +1,18 @@
+services:
+  scheduler:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SCHEDULED_PORT:-47821}:47821"
+    volumes:
+      - scheduler_data:/data
+      - scheduler_secrets:/secrets
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:47821/health')"]
+      interval: 30s
+      timeout: 5s
+volumes:
+  scheduler_data:
+  scheduler_secrets:
