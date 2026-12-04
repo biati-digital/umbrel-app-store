@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - scheduled-v*
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish (for example, 0.1.3)
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -20,8 +26,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate release version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#scheduled-v}"
+          version="${REQUESTED_VERSION:-${GITHUB_REF_NAME#scheduled-v}}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           printf 'VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
