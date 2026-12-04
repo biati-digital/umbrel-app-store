@@ -2,6 +2,7 @@ from scheduler import *
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 import logging
+import socket
 STORE=Store()
 HTML=Path(__file__).with_name('index.html').read_bytes()
 MAIL_HTML=Path(__file__).with_name('mail.html').read_bytes()
@@ -10,11 +11,30 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self,status,body,typ='application/json'):
         data=json.dumps(body).encode() if typ=='application/json' else body
         self.send_response(status); self.send_header('Content-Type',typ); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('X-Frame-Options','DENY'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+    def from_umbrel_proxy(self):
+        proxy_host = os.getenv('UMBREL_PROXY_HOST')
+        if not proxy_host:
+            return False
+        try:
+            _, _, addresses = socket.gethostbyname_ex(proxy_host)
+        except OSError:
+            return False
+        # Trust the Docker peer, not headers supplied by the request.
+        return self.client_address[0] in addresses
+
     def route(self):
         path=urlparse(self.path).path
-        if os.getenv('ACCESS_MODE','local')=='local':
+        access_mode = os.getenv('ACCESS_MODE', 'local')
+        if access_mode == 'local':
             host=self.headers.get('Host','').lower().split(':')[0]
             if host not in ('localhost','127.0.0.1'): return self.reply(403,{'error':'Local access only'})
+        elif access_mode == 'proxy':
+            if self.command == 'GET' and path == '/health' and self.client_address[0] == '127.0.0.1':
+                return self.reply(200, {'ok': True})
+            if not self.from_umbrel_proxy():
+                return self.reply(403, {'error': 'Open Scheduled through Umbrel'})
+        else:
+            return self.reply(503, {'error': 'Invalid access mode'})
         if self.command=='GET' and path=='/': return self.reply(200,HTML,'text/html; charset=utf-8')
         if self.command=='GET' and path=='/mail': return self.reply(200,MAIL_HTML,'text/html; charset=utf-8')
         if self.command=='GET' and path=='/health': return self.reply(200,{'ok':True})
