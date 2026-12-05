@@ -5,6 +5,7 @@ class FakeServer:
     def __init__(self):
         self.boxes = {'Drafts': {}, 'Sent': {}}
         self.next_uid = 1
+        self.rewrite = lambda raw: raw
 
     def mail(self, account):
         return FakeMail(self)
@@ -29,7 +30,7 @@ class FakeMail:
         self.server.boxes.setdefault('Scheduled', {})
 
     def append(self, box, raw, flags=None):
-        self.box(box)[self.server.next_uid] = raw
+        self.box(box)[self.server.next_uid] = self.server.rewrite(raw)
         self.server.next_uid += 1
 
     def find(self, box, header, value, since=None, scan_all=False):

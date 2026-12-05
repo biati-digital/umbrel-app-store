@@ -1,6 +1,6 @@
 import base64, json, pathlib, re, tempfile, time, unittest, uuid
 from unittest.mock import patch
-from scheduler import Mail, Missing, Store, Problem, clean, digest, envelope, parse
+from scheduler import Mail, Missing, Store, Problem, clean, digest, envelope, parse, stored_difference
 from fake_mail import FakeMail, FakeServer
 
 RAW = (b'From: Me <me@example.com>\nTo: to@example.com\nCc: cc@example.com\nSubject: Hello\n'
@@ -123,6 +123,30 @@ class DeviceTests(unittest.TestCase):
         receipt = self.s.ingest(req)
         self.s.status(receipt['id'], 'attention', 'Delivery interrupted')
         with self.assertRaises(Problem): self.s.ingest(req)
+
+    def test_provider_rewrite_accepted_when_equivalent(self):
+        def rewrite(raw):
+            raw = raw.replace(b'Subject: Hello\r\n', b'Subject:\r\n Hello\r\nX-Zoho-Virus-Status: 1\r\n')
+            return raw.replace(b'Content-Type: text/html\r\n\r\n<p>Hi <b>there</b></p>',
+                               b'Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n' + base64.b64encode(b'<p>Hi <b>there</b></p>'))
+        self.server.rewrite = rewrite
+        receipt = self.s.ingest(self.request())
+        (_, stored), = self.server.boxes['Scheduled'].items()
+        self.assertIn(b'X-Zoho-Virus-Status', stored)
+        job = self.s.one('SELECT hash, status FROM jobs WHERE id=?', (receipt['id'],))
+        self.assertEqual((job['hash'], job['status']), (digest(stored), 'scheduled'))
+
+    def test_provider_rewrite_rejected_when_content_differs(self):
+        self.server.rewrite = lambda raw: raw.replace(b'To: to@example.com', b'To: other@example.com')
+        with self.assertRaisesRegex(Problem, 'header to'): self.s.ingest(self.request())
+        self.server.rewrite = lambda raw: raw.replace(b'JVBERi0=', b'JVBERi4w')
+        with self.assertRaisesRegex(Problem, r'part 2 \(application/pdf\) content'): self.s.ingest(self.request(RAW.replace(b'<abc@', b'<def@')))
+
+    def test_stored_difference_ignores_line_endings_in_text(self):
+        ours = b'From: a@x.com\r\nContent-Type: text/plain\r\n\r\nline 1  \r\nline 2\r\n'
+        self.assertIsNone(stored_difference(ours, ours.replace(b'1  \r\n', b'1\n')))
+        self.assertEqual(stored_difference(ours, ours.replace(b'line 2', b'line 3')), 'part 1 (text/plain) content')
+        self.assertEqual(stored_difference(ours, ours.replace(b'\r\n\r\n', b'\r\nBcc: z@x.com\r\n\r\n')), 'header bcc')
 
 
 class HeaderBlindIMAP:

@@ -31,6 +31,33 @@ def clean(raw, add=None):
     if add: fields += [f'{k}: {v}'.encode('ascii') for k,v in add.items()]
     return b'\r\n'.join(fields)+sep+body
 
+STRICT_FIELDS={'from','sender','reply-to','to','cc','bcc','subject','message-id','in-reply-to','references','x-umbrel-scheduled-id','x-umbrel-scheduled-at'}
+def field_values(m,name):
+    try: return [re.sub(r'\s+',' ',str(v)).strip() for v in m.get_all(name,[])]
+    except Exception: return [re.sub(r'\s+',' ',x).strip() for k,x in m.raw_items() if k.lower()==name]
+def part_body(part):
+    data=part.get_payload(decode=True) or b''
+    if part.get_content_maintype()=='text': data=b'\n'.join(x.rstrip() for x in re.split(rb'\r\n|\r|\n',data)).rstrip()
+    return data
+def stored_difference(ours,theirs):
+    # IMAP servers may refold headers, add their own fields or re-encode MIME parts on APPEND.
+    # The stored copy is what gets delivered, so it must carry the same fields and decoded content.
+    a,b=parse(ours),parse(theirs)
+    names={k.lower() for k in a.keys()}|(STRICT_FIELDS&{k.lower() for k in b.keys()})
+    for name in sorted(names-{'content-type','content-transfer-encoding','mime-version'}):
+        if field_values(a,name)!=field_values(b,name): return f'header {name}'
+    pa,pb=[x for x in a.walk() if not x.is_multipart()],[x for x in b.walk() if not x.is_multipart()]
+    if len(pa)!=len(pb): return f'MIME parts {len(pa)} vs {len(pb)}'
+    for i,(x,y) in enumerate(zip(pa,pb),1):
+        for key in (lambda p:p.get_content_type(),lambda p:p.get_content_charset(),lambda p:p.get_filename(),lambda p:p.get_content_disposition(),lambda p:field_values(p,'content-id')):
+            if key(x)!=key(y): return f'part {i} ({x.get_content_type()}) metadata'
+        if part_body(x)!=part_body(y): return f'part {i} ({x.get_content_type()}) content'
+    return None
+def check_stored(ours,theirs):
+    if theirs==ours: return
+    reason=stored_difference(ours,theirs)
+    if reason: raise Problem(f'Provider changed the stored message ({reason}); review Scheduled folder')
+
 def envelope(raw,account):
     m=parse(raw)
     if any(k.lower().startswith('resent-') for k in m.keys()): raise Problem('Resent messages unsupported')
@@ -240,7 +267,7 @@ class Store:
             try:
                 scheduled=clean(raw,{'Message-ID':mid,'X-Umbrel-Scheduled-ID':sid,'X-Umbrel-Scheduled-At':datetime.fromtimestamp(due, __import__('datetime').timezone.utc).isoformat()})
                 m.ensure(); m.append('Scheduled',scheduled,'(\\Seen)'); _,remote=m.scheduled(sid)
-                if remote!=scheduled: raise Problem('Provider changed message bytes; review')
+                check_stored(scheduled,remote); envelope(remote,a)
                 if m.select(a['drafts'])!=int(validity) or m.fetch(uid)!=raw: raise Problem('Draft changed')
                 m.delete(uid)
                 self.db.execute('UPDATE jobs SET hash=?,status=? WHERE id=?',(digest(remote),'scheduled',sid))
@@ -386,7 +413,7 @@ class Store:
             except sqlite3.IntegrityError: raise Problem('This message is already scheduled')
             try:
                 m.ensure(); m.append('Scheduled',scheduled,'(\\Seen)'); _,remote=m.scheduled(sid)
-                if remote!=scheduled: raise Problem('Provider changed message bytes; review Scheduled folder')
+                check_stored(scheduled,remote); envelope(remote,a)
                 self.db.execute('UPDATE jobs SET hash=?,status=?,note=? WHERE id=?',(digest(remote),'scheduled','Stored from Apple Mail',sid))
             except Exception:
                 self.status(sid,'attention',HANDOFF_INCOMPLETE+'; check Scheduled folder'); raise
