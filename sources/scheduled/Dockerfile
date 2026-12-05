@@ -4,7 +4,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && useradd -u 1000 -m scheduler \
     && install -d -m 0700 -o 1000 -g 1000 /data /secrets
-COPY scheduler.py app.py index.html mail.html ./
+COPY scheduler.py app.py index.html ./
 USER 1000:1000
 ENV DATA_DIR=/data SECRET_DIR=/secrets PORT=47821 BIND_HOST=0.0.0.0 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 47821

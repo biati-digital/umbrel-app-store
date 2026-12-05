@@ -5,7 +5,7 @@ import logging
 import socket
 STORE=Store()
 HTML=Path(__file__).with_name('index.html').read_bytes()
-MAIL_HTML=Path(__file__).with_name('mail.html').read_bytes()
+MAX_DEVICE_BODY=48*1024*1024
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def reply(self,status,body,typ='application/json'):
@@ -36,8 +36,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             return self.reply(503, {'error': 'Invalid access mode'})
         if self.command=='GET' and path=='/': return self.reply(200,HTML,'text/html; charset=utf-8')
-        if self.command=='GET' and path=='/mail': return self.reply(200,MAIL_HTML,'text/html; charset=utf-8')
         if self.command=='GET' and path=='/health': return self.reply(200,{'ok':True})
+        if path.startswith('/device/v1/'): return self.device_route(path)
         # Umbrel authenticates all traffic at app_proxy; the backend is not published.
         # Standalone is loopback-only (local trusted users). Require a non-simple
         # same-origin browser request for API access, no CORS support.
@@ -63,6 +63,9 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command=='POST' and path=='/api/account/pause': STORE.db.execute('UPDATE accounts SET paused=? WHERE id=?',(int(bool(p['paused'])),p['id'])); result={'ok':True}
             elif self.command=='POST' and path=='/api/drafts': result=STORE.drafts(p['account'])
             elif self.command=='POST' and path=='/api/schedule': result={'id':STORE.schedule(p['account'],int(p['uid']),int(p['validity']),int(p['due']),p['hash'])}
+            elif path=='/api/devices' and self.command=='GET': result=STORE.devices()
+            elif self.command=='POST' and path=='/api/devices/pair': result={'token':STORE.pair(p.get('name'))}
+            elif self.command=='POST' and path=='/api/devices/revoke': STORE.revoke(p['id']); result={'ok':True}
             elif self.command=='POST' and path=='/api/action': STORE.action(p['id'],p['action'],p.get('due')); result={'ok':True}
             elif self.command=='POST' and path=='/api/settings':
                 k=p['key']; v=p['value']
@@ -71,6 +74,25 @@ class Handler(BaseHTTPRequestHandler):
                 STORE.db.execute('UPDATE settings SET v=? WHERE k=?',(int(v),k));
                 if k=='suspended' and not v: PAUSE_REQUESTED.clear()
                 result={'ok':True}
+            else: return self.reply(404,{'error':'Not found'})
+        self.reply(200,result)
+    def device_route(self,path):
+        # Bearer-authenticated API for the Apple Mail extension. Umbrel's app_proxy
+        # whitelists /device/v1/* only; the pairing token is the sole credential here.
+        auth=self.headers.get('Authorization','')
+        with LOCK: device=STORE.device(auth[7:].strip()) if auth.startswith('Bearer ') else None
+        if not device: return self.reply(401,{'error':'Pairing code rejected. Pair Apple Mail again from the Scheduled dashboard.'})
+        p={}
+        if self.command=='POST':
+            if self.headers.get('Content-Type','').split(';')[0].strip()!='application/json': return self.reply(415,{'error':'JSON required'})
+            length=int(self.headers.get('Content-Length','0'))
+            if length>MAX_DEVICE_BODY: return self.reply(413,{'error':'Message too large for Scheduled (limit about 35 MB)'})
+            p=json.loads(self.rfile.read(length) or b'{}')
+        with LOCK:
+            if self.command=='GET' and path=='/device/v1/status': result={'accounts':[{k:a.get(k) for k in ('id','name','email','aliases','paused')} for a in STORE.accounts()],'suspended':STORE.setting('suspended'),'live':STORE.setting('live')}
+            elif self.command=='POST' and path=='/device/v1/schedule': result=STORE.ingest(p)
+            elif self.command=='POST' and path=='/device/v1/job': result=STORE.device_job(str(p['id']))
+            elif self.command=='POST' and path=='/device/v1/cancel': STORE.discard(str(p['id'])); result={'ok':True}
             else: return self.reply(404,{'error':'Not found'})
         self.reply(200,result)
     def handle_request(self):

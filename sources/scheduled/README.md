@@ -13,3 +13,17 @@ mailbox before resuming live delivery.
 
 Build and run locally with `docker compose up -d --build`, then open
 `http://127.0.0.1:47821`. The tests use simulated mail connections.
+
+## Apple Mail extension (0.2.0)
+
+The dashboard's **Pair Apple Mail** button issues a pairing code once. The
+Scheduled extension for Apple Mail stores it in the Mac's keychain and uses
+it as a bearer token on `/device/v1/*`, the only path Umbrel's app proxy
+lets through without the Umbrel login. Revoke codes from the dashboard.
+
+When you click Send on a message armed in the extension, Apple Mail hands
+the complete message (HTML, signature, attachments, Cc and Bcc) to the
+extension, which uploads it here. Scheduled appends it to the account's
+`Scheduled` folder, reads it back, and only then confirms. Delivery later
+refuses to send if the same Message-ID is found in Sent or Drafts, so a
+message that Mail sent anyway, or a draft left behind, is never delivered twice.

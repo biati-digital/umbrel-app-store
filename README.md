@@ -23,10 +23,14 @@ repository as a Community App Store, install Scheduled, and open it from the
 Umbrel dashboard. Keep Umbrel login enabled.
 
 On umbrelOS 1.7.3, the native app proxy listens over HTTP at
-`http://umbrel.local:37821`. For credentials and the Apple Mail companion,
-use a separately configured HTTPS endpoint that preserves Umbrel authentication
-and has a certificate trusted by your Mac. This release uses the legacy
-app proxy in umbrelOS 1.7.3.
+`http://umbrel.local:37821`. Prefer an HTTPS endpoint that preserves Umbrel
+authentication and has a certificate trusted by your Mac. This release uses
+the legacy app proxy in umbrelOS 1.7.3.
+
+To schedule from Apple Mail, open Scheduled, choose **Pair Apple Mail**, and
+paste the code into the clock button of a new message in Mail, together with
+the Scheduled address. Only `/device/v1/*` bypasses the Umbrel login, and it
+requires that pairing code.
 
 The app starts suspended with live delivery disabled. When moving from a
 standalone installation, preserve both `scheduler.sqlite` and `master.key`

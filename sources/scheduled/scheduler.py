@@ -1,4 +1,4 @@
-import os, sqlite3, json, time, uuid, hashlib, imaplib, smtplib, ssl, re, contextlib, threading, email, email.policy, email.utils, fcntl, secrets, hmac
+import os, base64, sqlite3, json, time, uuid, hashlib, imaplib, smtplib, ssl, re, contextlib, threading, email, email.policy, email.utils, fcntl, secrets, hmac
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from datetime import datetime
@@ -39,6 +39,10 @@ def envelope(raw,account):
     recipients=list(dict.fromkeys(a for _,a in email.utils.getaddresses(sum((m.get_all(k,[]) for k in ['To','Cc','Bcc']),[])) if a))
     if not recipients or any(not x.isascii() or '@' not in x or '\n' in x or '\r' in x for x in recipients+[sender[0][1]]): raise Problem('Missing or unsupported SMTP addresses')
     return sender[0][1],recipients
+
+ADDRESS=re.compile(r'[^\s<>(),;:"\\@]+@[^\s<>(),;:"\\@]+')
+def normalize_crlf(raw): return re.sub(rb'\r\n|\r|\n',b'\r\n',raw)
+def token_hash(token): return hashlib.sha256(token.encode()).hexdigest()
 
 def quote(s): return '"'+s.replace('\\','\\\\').replace('"','\\"')+'"'
 class Mail:
@@ -159,7 +163,12 @@ class Store:
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v INTEGER NOT NULL);
         INSERT OR IGNORE INTO settings VALUES('suspended',1),('live',0);
         UPDATE jobs SET status='uncertain',note='Restart during SMTP; do not retry' WHERE status='sending';
+        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, last_seen INTEGER);
         UPDATE jobs SET status='attention',note='Interrupted scheduling/editing; manual review' WHERE status IN ('staging','editing');''')
+        columns={r['name'] for r in self.rows('PRAGMA table_info(jobs)')}
+        if 'client_key' not in columns: self.db.execute('ALTER TABLE jobs ADD COLUMN client_key TEXT')
+        if 'source' not in columns: self.db.execute('ALTER TABLE jobs ADD COLUMN source TEXT')
+        self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS jobs_client_key ON jobs(client_key) WHERE client_key IS NOT NULL')
     def rows(self,sql,args=()): return [dict(x) for x in self.db.execute(sql,args)]
     def one(self,sql,args=()):
         r=self.rows(sql,args)
@@ -244,7 +253,7 @@ class Store:
                 deliver(a,raw,final)
                 self.status(id,'sent','SMTP accepted; cleanup pending')
                 try:
-                    if not m.find(a['sent'],'Message-ID',j['mid']): m.append(a['sent'],clean(raw),'(\\Seen)')
+                    if not m.find(a['sent'],'Message-ID',j['mid']): m.append(a['sent'],clean(raw,{}),'(\\Seen)')
                     uid2,remote=m.scheduled(id)
                     if digest(remote)!=j['hash']: raise Ambiguous('Changed after send')
                     m.delete(uid2); self.status(id,'sent','SMTP accepted; cleanup complete')
@@ -307,3 +316,72 @@ class Store:
         for j in jobs:
             if PAUSE_REQUESTED.is_set(): break
             with LOCK: self.run(j['id'])
+    def pair(self,name):
+        name=str(name or 'Apple Mail').strip()[:80] or 'Apple Mail'
+        token='sch_'+secrets.token_urlsafe(32)
+        self.db.execute('INSERT INTO devices VALUES(?,?,?,?,NULL)',(str(uuid.uuid4()),name,token_hash(token),now()))
+        return token
+    def devices(self): return self.rows('SELECT id,name,created,last_seen FROM devices ORDER BY created DESC')
+    def revoke(self,id): self.db.execute('DELETE FROM devices WHERE id=?',(id,))
+    def device(self,token):
+        if not isinstance(token,str) or not token.startswith('sch_'): return None
+        rows=self.rows('SELECT id,token_hash FROM devices WHERE token_hash=?',(token_hash(token),))
+        if not rows or not hmac.compare_digest(rows[0]['token_hash'],token_hash(token)): return None
+        self.db.execute('UPDATE devices SET last_seen=? WHERE id=?',(now(),rows[0]['id'])); return rows[0]['id']
+    def sender_account(self,sender):
+        sender=sender.lower(); matches=[a for a in self.accounts() if sender in {a['email'].lower(),*[x.lower() for x in a.get('aliases',[])]}]
+        if len(matches)!=1: raise Problem('The From address is not an account on Scheduled' if not matches else 'The From address matches several accounts')
+        return self.account(matches[0]['id'])
+    def receipt(self,j): return {'id':j['id'],'due':j['due'],'subject':j['subject'],'account':j['account'],'source_sha256':j['source']}
+    def ingest(self,p):
+        # A complete RFC 5322 message produced by Apple Mail at Send time, stored only in IMAP Scheduled.
+        key=str(p.get('session','')); due=int(p['due']); raw=base64.b64decode(p['raw'],validate=True)
+        if not re.fullmatch(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}',key): raise Problem('Invalid compose session')
+        if due<=now()+30: raise Problem('Choose a future time')
+        source=digest(raw)
+        existing=self.rows('SELECT * FROM jobs WHERE client_key=?',(key,))
+        if existing:
+            j=existing[0]
+            if j['source']==source and j['status'] in ('scheduled','retry','paused') and j['due']==due: return self.receipt(j)
+            if j['status']=='attention': raise Problem('A previous handoff of this message needs review in the Scheduled dashboard')
+            raise Problem('This compose window already has a schedule; cancel it first')
+        raw=normalize_crlf(raw); original=parse(raw)
+        bcc=[str(x) for x in p.get('bcc',[])]
+        if any(not ADDRESS.fullmatch(x) or not x.isascii() for x in bcc): raise Problem('Invalid Bcc address')
+        a=self.sender_account(str(p.get('from','')))
+        if any(str(k).lower().startswith('x-send-later-') for k in original.keys()): raise Problem('Native/other scheduled message not supported')
+        mid=str(original.get('Message-ID') or '')
+        if not re.fullmatch(r'<[^<>\s]+@[^<>\s]+>',mid) or not mid.isascii(): raise Problem('Message has no valid Message-ID')
+        sid=str(uuid.uuid4()); add={'X-Umbrel-Scheduled-ID':sid,'X-Umbrel-Scheduled-At':datetime.fromtimestamp(due,__import__('datetime').timezone.utc).isoformat()}
+        if bcc and not original.get_all('Bcc'): add={'Bcc':',\r\n '.join(bcc),**add}
+        scheduled=clean(raw,add); envelope(scheduled,a)
+        with Mail(a) as m:
+            if m.find(a['sent'],'Message-ID',mid): raise Problem('This message is already in Sent')
+            try: self.db.execute('INSERT INTO jobs(id,account,mid,hash,subject,due,status,client_key,source) VALUES(?,?,?,?,?,?,?,?,?)',(sid,a['id'],mid,'',str(original.get('Subject',''))[:300],due,'staging',key,source))
+            except sqlite3.IntegrityError: raise Problem('This message is already scheduled')
+            try:
+                m.ensure(); m.append('Scheduled',scheduled,'(\\Seen)'); _,remote=m.scheduled(sid)
+                if remote!=scheduled: raise Problem('Provider changed message bytes; review Scheduled folder')
+                self.db.execute('UPDATE jobs SET hash=?,status=?,note=? WHERE id=?',(digest(remote),'scheduled','Stored from Apple Mail',sid))
+            except Exception:
+                self.status(sid,'attention','Apple Mail handoff incomplete; check Scheduled folder'); raise
+        return self.receipt(self.one('SELECT * FROM jobs WHERE id=?',(sid,)))
+    def device_job(self,id):
+        j=self.one('SELECT * FROM jobs WHERE id=? AND client_key IS NOT NULL',(id,)); stored=False
+        if j['status'] in ('scheduled','retry','paused'):
+            with Mail(self.account(j['account'])) as m:
+                _,raw=m.scheduled(id); stored=digest(raw)==j['hash']
+        return {'id':j['id'],'status':j['status'],'due':j['due'],'stored':stored}
+    def discard(self,id):
+        j=self.one('SELECT * FROM jobs WHERE id=? AND client_key IS NOT NULL',(id,))
+        if j['status'] not in ('scheduled','retry','paused'): raise Problem('Job not actionable; manual review required')
+        self.status(id,'editing','Delivery blocked')
+        try:
+            with Mail(self.account(j['account'])) as m:
+                uid,raw=m.scheduled(id)
+                if digest(raw)!=j['hash']: raise Ambiguous('Changed copy')
+                m.delete(uid)
+        except Missing: pass
+        except Exception: self.status(id,'attention','Cancel from Apple Mail interrupted; check Scheduled folder'); raise
+        # Frees Message-ID and compose session so the same message can be sent normally or rescheduled.
+        self.db.execute("UPDATE jobs SET status='cancelled',note='Cancelled from Apple Mail',mid='cancelled:'||id||':'||mid,client_key=NULL WHERE id=?",(id,))

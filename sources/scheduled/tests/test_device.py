@@ -1,0 +1,111 @@
+import base64, json, pathlib, tempfile, time, unittest, uuid
+from unittest.mock import patch
+from scheduler import Store, Problem, clean, digest, envelope, parse
+from fake_mail import FakeServer
+
+RAW = (b'From: Me <me@example.com>\nTo: to@example.com\nCc: cc@example.com\nSubject: Hello\n'
+       b'Message-ID: <abc@example.com>\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=X\n\n'
+       b'--X\nContent-Type: text/html\n\n<p>Hi <b>there</b></p>\n--X\nContent-Type: application/pdf\n'
+       b'Content-Disposition: attachment; filename=a.pdf\nContent-Transfer-Encoding: base64\n\nJVBERi0=\n--X--\n')
+ACCOUNT = {'id': 'a', 'paused': False, 'email': 'me@example.com', 'aliases': [], 'sent': 'Sent', 'drafts': 'Drafts', 'name': 'Me'}
+
+
+class DeviceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); p = pathlib.Path(self.tmp.name)
+        self.s = Store(p / 'data', p / 'secrets')
+        self.s.db.execute("INSERT INTO accounts VALUES('a',?,X'00',0)", (json.dumps({k: ACCOUNT[k] for k in ('email', 'aliases', 'name', 'sent', 'drafts')}),))
+        self.s.account = lambda id: dict(ACCOUNT)
+        self.server = FakeServer()
+        self.patch = patch('scheduler.Mail', side_effect=self.server.mail); self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop(); self.s.db.close(); self.s.lockfile.close(); self.tmp.cleanup()
+
+    def request(self, raw=RAW, session=None, due=None, bcc=('hidden@example.com',), sender='me@example.com'):
+        return {'session': session or str(uuid.uuid4()), 'due': due or int(time.time()) + 3600, 'from': sender,
+                'bcc': list(bcc), 'raw': base64.b64encode(raw).decode()}
+
+    def test_pairing(self):
+        token = self.s.pair('Mac')
+        self.assertTrue(token.startswith('sch_'))
+        self.assertIsNotNone(self.s.device(token))
+        self.assertIsNone(self.s.device(token + 'x'))
+        self.assertNotIn(token, json.dumps(self.s.rows('SELECT * FROM devices')))
+        self.s.revoke(self.s.devices()[0]['id'])
+        self.assertIsNone(self.s.device(token))
+
+    def test_ingest_stores_complete_message_with_bcc(self):
+        receipt = self.s.ingest(self.request())
+        self.assertEqual(receipt['source_sha256'], digest(RAW))
+        (uid, stored), = self.server.boxes['Scheduled'].items()
+        self.assertIn(b'<p>Hi <b>there</b></p>', stored)
+        self.assertIn(b'filename=a.pdf', stored)
+        self.assertIn(b'\r\nBcc: hidden@example.com\r\n', stored)
+        self.assertNotIn(b'\n\n', stored.replace(b'\r\n', b''))
+        _, recipients = envelope(stored, ACCOUNT)
+        self.assertEqual(recipients, ['to@example.com', 'cc@example.com', 'hidden@example.com'])
+        self.assertNotIn(b'Bcc', clean(stored))
+        self.assertEqual(self.server.boxes['Sent'], {})
+        job = self.s.device_job(receipt['id'])
+        self.assertEqual((job['status'], job['stored']), ('scheduled', True))
+
+    def test_retry_is_idempotent(self):
+        req = self.request()
+        first = self.s.ingest(req); second = self.s.ingest(req)
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.server.boxes['Scheduled']), 1)
+
+    def test_same_message_other_window_rejected(self):
+        self.s.ingest(self.request())
+        with self.assertRaisesRegex(Problem, 'already scheduled'):
+            self.s.ingest(self.request())
+        self.assertEqual(len(self.server.boxes['Scheduled']), 1)
+
+    def test_already_sent_rejected(self):
+        self.server.boxes['Sent'][99] = RAW.replace(b'\n', b'\r\n')
+        with self.assertRaisesRegex(Problem, 'already in Sent'):
+            self.s.ingest(self.request())
+        self.assertNotIn('Scheduled', self.server.boxes)
+        self.assertEqual(self.s.rows('SELECT * FROM jobs'), [])
+
+    def test_unknown_sender_and_past_due(self):
+        with self.assertRaisesRegex(Problem, 'not an account'):
+            self.s.ingest(self.request(sender='other@example.com'))
+        with self.assertRaisesRegex(Problem, 'future'):
+            self.s.ingest(self.request(due=int(time.time()) + 5))
+
+    def test_cancel_frees_message_for_reschedule(self):
+        receipt = self.s.ingest(self.request())
+        self.s.discard(receipt['id'])
+        self.assertEqual(self.server.boxes['Scheduled'], {})
+        self.assertEqual(self.s.one('SELECT status FROM jobs WHERE id=?', (receipt['id'],))['status'], 'cancelled')
+        again = self.s.ingest(self.request())
+        self.assertNotEqual(again['id'], receipt['id'])
+
+    def test_leftover_draft_blocks_delivery(self):
+        receipt = self.s.ingest(self.request())
+        self.server.boxes['Drafts'][50] = RAW.replace(b'\n', b'\r\n')
+        self.s.db.execute("UPDATE settings SET v=0 WHERE k='suspended'"); self.s.db.execute("UPDATE settings SET v=1 WHERE k='live'")
+        self.s.db.execute('UPDATE jobs SET due=? WHERE id=?', (int(time.time()) - 1, receipt['id']))
+        with patch('scheduler.deliver') as deliver:
+            self.s.tick(); deliver.assert_not_called()
+        self.assertEqual(self.s.one('SELECT status FROM jobs WHERE id=?', (receipt['id'],))['status'], 'attention')
+
+    def test_delivery_after_handoff(self):
+        receipt = self.s.ingest(self.request())
+        self.s.db.execute("UPDATE settings SET v=0 WHERE k='suspended'"); self.s.db.execute("UPDATE settings SET v=1 WHERE k='live'")
+        self.s.db.execute('UPDATE jobs SET due=? WHERE id=?', (int(time.time()) - 1, receipt['id']))
+        with patch('scheduler.deliver') as deliver:
+            self.s.tick()
+            payload = deliver.call_args[0][1]
+        self.assertEqual(envelope(payload, ACCOUNT)[1], ['to@example.com', 'cc@example.com', 'hidden@example.com'])
+        self.assertEqual(self.s.one('SELECT status FROM jobs WHERE id=?', (receipt['id'],))['status'], 'sent')
+        (_, sent), = self.server.boxes['Sent'].items()
+        self.assertIn(b'Bcc: hidden@example.com', sent)
+        self.assertNotIn(b'X-Umbrel', sent)
+        self.assertEqual(self.server.boxes['Scheduled'], {})
+
+
+if __name__ == '__main__':
+    unittest.main()
