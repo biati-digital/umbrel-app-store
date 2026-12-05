@@ -6,6 +6,7 @@ class FakeServer:
         self.boxes = {'Drafts': {}, 'Sent': {}}
         self.next_uid = 1
         self.rewrite = lambda raw: raw
+        self.fail_delete = 0
 
     def mail(self, account):
         return FakeMail(self)
@@ -35,6 +36,25 @@ class FakeMail:
 
     def find(self, box, header, value, since=None, scan_all=False):
         return [(uid, raw) for uid, raw in self.box(box).items() if str(parse(raw).get(header, '')) == value]
+
+    def with_header(self, box, header):
+        out = []
+        for uid, raw in list(self.box(box).items()):
+            value = str(parse(raw).get(header, '')).strip()
+            if value:
+                out.append((uid, value, raw))
+        return out
+
+    def fetch_in(self, box, uid):
+        if uid not in self.box(box):
+            raise Missing('Message missing')
+        return self.box(box)[uid]
+
+    def delete_in(self, box, uid):
+        if self.server.fail_delete:
+            self.server.fail_delete -= 1
+            raise Problem('Could not confirm removal')
+        self.box(box).pop(uid, None)
 
     def scheduled(self, sid):
         rows = self.find('Scheduled', 'X-Umbrel-Scheduled-ID', sid) if 'Scheduled' in self.server.boxes else []

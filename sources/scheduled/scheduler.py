@@ -24,7 +24,7 @@ def clean(raw, add=None):
     head, sep, body=raw.partition(b'\r\n\r\n')
     if not sep: raise Problem('Malformed MIME message')
     fields=re.split(br'\r\n(?![ \t])',head)
-    remove={b'bcc',b'resent-bcc',b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version'} if add is None else {b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version'}
+    remove={b'bcc',b'resent-bcc',b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version',b'x-halo-send-at'} if add is None else {b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version',b'x-halo-send-at'}
     # Bcc is retained in the private scheduled copy, never in SMTP DATA.
     if add is not None and 'Message-ID' in add: remove.add(b'message-id')
     fields=[f for f in fields if f.split(b':',1)[0].lower() not in remove and not (add is None and f.split(b':',1)[0].lower().startswith(b'x-mozilla-'))]
@@ -72,6 +72,18 @@ def normalize_crlf(raw): return re.sub(rb'\r\n|\r|\n',b'\r\n',raw)
 def token_hash(token): return hashlib.sha256(token.encode()).hexdigest()
 
 HANDOFF_INCOMPLETE='Apple Mail handoff incomplete'
+DRAFT_HEADER='X-Halo-Send-At'
+DRAFT_PENDING=('draft-waiting','draft-retry')
+DRAFT_ONLY_FIELDS={b'x-halo-send-at',b'x-identity-key',b'x-account-key',b'date'}
+def draft_outgoing(raw):
+    # Thunderbird (halo.spaces) drafts: drop client bookkeeping and date the message at send time.
+    head,sep,body=normalize_crlf(raw).partition(b'\r\n\r\n')
+    if not sep: raise Problem('Malformed MIME message')
+    fields=[f for f in re.split(br'\r\n(?![ \t])',head) if f.split(b':',1)[0].lower() not in DRAFT_ONLY_FIELDS and not f.lower().startswith(b'x-mozilla-')]
+    fields.append(b'Date: '+email.utils.formatdate(localtime=True).encode('ascii'))
+    return b'\r\n'.join(fields)+sep+body
+def draft_due(value):
+    return int(value)//1000 if re.fullmatch(r'\d{10,16}',value or '') else None
 MONTHS=('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec')
 def imap_date(ts): d=datetime.fromtimestamp(ts,__import__('datetime').timezone.utc); return f'{d.day}-{MONTHS[d.month-1]}-{d.year}'
 def written_at(raw):
@@ -129,6 +141,18 @@ class Mail:
             except Missing: continue
             if str(parse(raw).get(header,''))==value: out.append((int(uid),raw))
         return out
+    def with_header(self,box,header):
+        # Every undeleted message in box carrying header, as (uid, value, raw); headers read directly for Zoho.
+        self.select(box); ids=self.search('UNDELETED'); out=[]
+        for uid,value in self.header_values(ids,header) if ids else []:
+            if not value: continue
+            try: out.append((int(uid),value,self.fetch(uid)))
+            except Missing: continue
+        return out
+    def fetch_in(self,box,uid):
+        self.select(box); return self.fetch(uid)
+    def delete_in(self,box,uid):
+        self.select(box); self.delete(uid)
     def scheduled(self,sid):
         rows=self.find('Scheduled','X-Umbrel-Scheduled-ID',sid,scan_all=True)
         if not rows: raise Missing('No longer in Scheduled')
@@ -367,6 +391,67 @@ class Store:
         for j in jobs:
             if PAUSE_REQUESTED.is_set(): break
             with LOCK: self.run(j['id'])
+    def scan_drafts(self):
+        # Drafts marked by halo.spaces "Send Later" (X-Halo-Send-At, epoch ms) are sent straight
+        # from Drafts when due, then filed in Sent and removed from Drafts.
+        with LOCK:
+            if PAUSE_REQUESTED.is_set() or self.setting('suspended'): return
+            ids=[r['id'] for r in self.rows('SELECT id FROM accounts WHERE paused=0')]
+        for aid in ids:
+            if PAUSE_REQUESTED.is_set(): break
+            with LOCK:
+                try: self.scan_account_drafts(self.account(aid))
+                except Exception: pass # Connection failure is not proof of anything; next cycle retries.
+    def scan_account_drafts(self,a):
+        with Mail(a) as m:
+            found=m.with_header(a['drafts'],DRAFT_HEADER); seen=set()
+            for uid,value,raw in found:
+                due=draft_due(value); mid=str(parse(raw).get('Message-ID') or '')
+                if due is None or not re.fullmatch(r'<[^<>\s]+@[^<>\s]+>',mid) or not mid.isascii(): continue
+                seen.add(mid); subject=str(parse(raw).get('Subject',''))[:300]
+                rows=self.rows('SELECT * FROM jobs WHERE account=? AND mid=?',(a['id'],mid))
+                if not rows:
+                    self.db.execute('INSERT INTO jobs(id,account,mid,hash,subject,due,status,note,source) VALUES(?,?,?,?,?,?,?,?,?)',(str(uuid.uuid4()),a['id'],mid,digest(raw),subject,due,'draft-waiting','Waiting in Drafts (Thunderbird)','drafts'))
+                    j=self.one('SELECT * FROM jobs WHERE account=? AND mid=?',(a['id'],mid))
+                else:
+                    j=rows[0]
+                    if j['source']!='drafts': continue
+                    if j['status']=='sent':
+                        if digest(raw)==j['hash']: self.finish_draft(m,a,j,uid,raw)
+                        continue
+                    if j['status'] not in DRAFT_PENDING: continue
+                    if (j['due'],j['hash'],j['subject'])!=(due,digest(raw),subject):
+                        self.db.execute("UPDATE jobs SET due=?,hash=?,subject=?,status='draft-waiting',note=?,retry=0 WHERE id=?",(due,digest(raw),subject,'Waiting in Drafts (Thunderbird)',j['id']))
+                        j=self.one('SELECT * FROM jobs WHERE id=?',(j['id'],))
+                if j['due']<=now() and j['retry']<=now(): self.send_draft(m,a,j,uid,raw)
+            for j in self.rows("SELECT * FROM jobs WHERE account=? AND source='drafts' AND status IN ('draft-waiting','draft-retry')",(a['id'],)):
+                if j['mid'] not in seen: self.release(j['id'],'Removed from Drafts or no longer scheduled')
+    def send_draft(self,m,a,j,uid,raw):
+        id=j['id']
+        if not self.setting('live'): self.status(id,'draft-waiting','Dry run: due, not sent (live SMTP is off)'); return
+        try:
+            outgoing=draft_outgoing(raw); envelope(outgoing,a)
+            if m.find(a['sent'],'Message-ID',j['mid'],written_at(raw)): raise Ambiguous('Message-ID already found in Sent')
+            self.status(id,'sending','SMTP attempt journaled')
+            def final():
+                if PAUSE_REQUESTED.is_set() or self.setting('suspended') or self.account(a['id'])['paused']: raise Problem('Suspended')
+                if m.fetch_in(a['drafts'],uid)!=raw: raise Ambiguous('Draft changed or removed before sending')
+            deliver(a,outgoing,final)
+            self.status(id,'sent','SMTP accepted; cleanup pending')
+            self.finish_draft(m,a,self.one('SELECT * FROM jobs WHERE id=?',(id,)),uid,raw,outgoing)
+        except Missing: self.release(id,'Removed from Drafts before sending')
+        except Ambiguous as e: self.status(id,'attention',str(e))
+        except Uncertain: self.status(id,'uncertain','SMTP outcome unknown; never auto-retry')
+        except Exception as e:
+            if self.one('SELECT status FROM jobs WHERE id=?',(id,))['status']=='sending' and not isinstance(e,(SafeRetry,Problem)):
+                self.status(id,'uncertain','Unknown failure during delivery')
+            else: self.status(id,'draft-retry',f'Not sent: {e}; retry in 5 min',now()+300)
+    def finish_draft(self,m,a,j,uid,raw,outgoing=None):
+        try:
+            if not m.find(a['sent'],'Message-ID',j['mid'],written_at(raw)): m.append(a['sent'],outgoing or draft_outgoing(raw),'(\\Seen)')
+            if m.fetch_in(a['drafts'],uid)!=raw: raise Ambiguous('Draft changed after send')
+            m.delete_in(a['drafts'],uid); self.status(j['id'],'sent','Sent from Drafts; filed in Sent')
+        except Exception: self.status(j['id'],'sent','SMTP accepted; Sent/Drafts cleanup requires review')
     def pair(self,name):
         name=str(name or 'Apple Mail').strip()[:80] or 'Apple Mail'
         token='sch_'+secrets.token_urlsafe(32)

@@ -102,12 +102,14 @@ class Handler(BaseHTTPRequestHandler):
     do_GET=handle_request; do_POST=handle_request
 
 def loop():
-    last_reconcile=0
+    last_reconcile=0; last_drafts=0
     while True:
         try:
             if time.monotonic()-last_reconcile>=60:
                 STORE.reconcile_pending(); last_reconcile=time.monotonic()
             STORE.tick()
+            if time.monotonic()-last_drafts>=30:
+                STORE.scan_drafts(); last_drafts=time.monotonic()
         except Exception: logging.warning('Scheduler cycle failed; no blind retry')
         time.sleep(15)
 if __name__=='__main__':
