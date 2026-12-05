@@ -32,7 +32,7 @@ class FakeMail:
         self.box(box)[self.server.next_uid] = raw
         self.server.next_uid += 1
 
-    def find(self, box, header, value):
+    def find(self, box, header, value, since=None, scan_all=False):
         return [(uid, raw) for uid, raw in self.box(box).items() if str(parse(raw).get(header, '')) == value]
 
     def scheduled(self, sid):

@@ -44,6 +44,14 @@ ADDRESS=re.compile(r'[^\s<>(),;:"\\@]+@[^\s<>(),;:"\\@]+')
 def normalize_crlf(raw): return re.sub(rb'\r\n|\r|\n',b'\r\n',raw)
 def token_hash(token): return hashlib.sha256(token.encode()).hexdigest()
 
+HANDOFF_INCOMPLETE='Apple Mail handoff incomplete'
+MONTHS=('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec')
+def imap_date(ts): d=datetime.fromtimestamp(ts,__import__('datetime').timezone.utc); return f'{d.day}-{MONTHS[d.month-1]}-{d.year}'
+def written_at(raw):
+    # Lower bound for where a copy of this message could appear in Sent or Drafts.
+    try: return int(email.utils.parsedate_to_datetime(str(parse(raw).get('Date'))).timestamp())-2*86400
+    except Exception: return now()-30*86400
+
 def quote(s): return '"'+s.replace('\\','\\\\').replace('"','\\"')+'"'
 class Mail:
     def __init__(self,a): self.a=a
@@ -72,15 +80,30 @@ class Mail:
         if not flags: raise Problem('Missing IMAP flags')
         if b'\\Deleted' in flags.group(1).split(): raise Missing('Message deleted')
         return rows[0][1]
-    def find(self,box,header,value):
-        self.select(box); ids=self.search('UNDELETED','HEADER',header,quote(value)); out=[]
-        for uid in ids:
+    def header_values(self,uids,header):
+        out=[]
+        for i in range(0,len(uids),400):
+            data=self.ok(self.c.uid('FETCH',b','.join(uids[i:i+400]).decode(),f'(UID BODY.PEEK[HEADER.FIELDS ({header.upper()})])'))
+            for item in data:
+                if not isinstance(item,tuple): continue
+                uid=re.search(rb'UID (\d+)',item[0])
+                if uid: out.append((uid.group(1),str(parse(item[1]).get(header,'')).strip()))
+        return out
+    def find(self,box,header,value,since=None,scan_all=False):
+        # Some providers (Zoho) return nothing for SEARCH HEADER on custom or even
+        # standard fields, so candidates also come from reading the header itself.
+        self.select(box); ids=set(self.search('UNDELETED','HEADER',header,quote(value)))
+        if scan_all: ids.update(self.search('UNDELETED'))
+        elif since is not None: ids.update(self.search('UNDELETED','SINCE',imap_date(since)))
+        ids=sorted(ids,key=int); out=[]
+        for uid,found in self.header_values(ids,header) if ids else []:
+            if found!=value: continue
             try: raw=self.fetch(uid)
             except Missing: continue
             if str(parse(raw).get(header,''))==value: out.append((int(uid),raw))
         return out
     def scheduled(self,sid):
-        rows=self.find('Scheduled','X-Umbrel-Scheduled-ID',sid)
+        rows=self.find('Scheduled','X-Umbrel-Scheduled-ID',sid,scan_all=True)
         if not rows: raise Missing('No longer in Scheduled')
         if len(rows)!=1: raise Ambiguous('Multiple scheduled copies')
         return rows[0]
@@ -234,8 +257,9 @@ class Store:
     def verify(self,m,j,a):
         uid,raw=m.scheduled(j['id'])
         if digest(raw)!=j['hash'] or str(parse(raw).get('Message-ID',''))!=j['mid']: raise Ambiguous('Scheduled content changed')
-        if m.find(a['sent'],'Message-ID',j['mid']): raise Ambiguous('Message-ID already found in Sent')
-        if m.find(a['drafts'],'Message-ID',j['mid']): raise Ambiguous('A matching draft still exists')
+        since=written_at(raw)
+        if m.find(a['sent'],'Message-ID',j['mid'],since): raise Ambiguous('Message-ID already found in Sent')
+        if m.find(a['drafts'],'Message-ID',j['mid'],scan_all=True): raise Ambiguous('A matching draft still exists')
         uid2,raw2=m.scheduled(j['id'])
         if digest(raw2)!=j['hash']: raise Ambiguous('Scheduled content changed')
         return uid2,raw2
@@ -253,7 +277,7 @@ class Store:
                 deliver(a,raw,final)
                 self.status(id,'sent','SMTP accepted; cleanup pending')
                 try:
-                    if not m.find(a['sent'],'Message-ID',j['mid']): m.append(a['sent'],clean(raw,{}),'(\\Seen)')
+                    if not m.find(a['sent'],'Message-ID',j['mid'],written_at(raw)): m.append(a['sent'],clean(raw,{}),'(\\Seen)')
                     uid2,remote=m.scheduled(id)
                     if digest(remote)!=j['hash']: raise Ambiguous('Changed after send')
                     m.delete(uid2); self.status(id,'sent','SMTP accepted; cleanup complete')
@@ -343,8 +367,9 @@ class Store:
         if existing:
             j=existing[0]
             if j['source']==source and j['status'] in ('scheduled','retry','paused') and j['due']==due: return self.receipt(j)
-            if j['status']=='attention': raise Problem('A previous handoff of this message needs review in the Scheduled dashboard')
-            raise Problem('This compose window already has a schedule; cancel it first')
+            if j['status']!='attention': raise Problem('This compose window already has a schedule; cancel it first')
+            if not str(j['note']).startswith(HANDOFF_INCOMPLETE): raise Problem('A previous handoff of this message needs review in the Scheduled dashboard')
+            self.retract(j)
         raw=normalize_crlf(raw); original=parse(raw)
         bcc=[str(x) for x in p.get('bcc',[])]
         if any(not ADDRESS.fullmatch(x) or not x.isascii() for x in bcc): raise Problem('Invalid Bcc address')
@@ -356,7 +381,7 @@ class Store:
         if bcc and not original.get_all('Bcc'): add={'Bcc':',\r\n '.join(bcc),**add}
         scheduled=clean(raw,add); envelope(scheduled,a)
         with Mail(a) as m:
-            if m.find(a['sent'],'Message-ID',mid): raise Problem('This message is already in Sent')
+            if m.find(a['sent'],'Message-ID',mid,written_at(raw)): raise Problem('This message is already in Sent')
             try: self.db.execute('INSERT INTO jobs(id,account,mid,hash,subject,due,status,client_key,source) VALUES(?,?,?,?,?,?,?,?,?)',(sid,a['id'],mid,'',str(original.get('Subject',''))[:300],due,'staging',key,source))
             except sqlite3.IntegrityError: raise Problem('This message is already scheduled')
             try:
@@ -364,7 +389,7 @@ class Store:
                 if remote!=scheduled: raise Problem('Provider changed message bytes; review Scheduled folder')
                 self.db.execute('UPDATE jobs SET hash=?,status=?,note=? WHERE id=?',(digest(remote),'scheduled','Stored from Apple Mail',sid))
             except Exception:
-                self.status(sid,'attention','Apple Mail handoff incomplete; check Scheduled folder'); raise
+                self.status(sid,'attention',HANDOFF_INCOMPLETE+'; check Scheduled folder'); raise
         return self.receipt(self.one('SELECT * FROM jobs WHERE id=?',(sid,)))
     def device_job(self,id):
         j=self.one('SELECT * FROM jobs WHERE id=? AND client_key IS NOT NULL',(id,)); stored=False
@@ -383,5 +408,13 @@ class Store:
                 m.delete(uid)
         except Missing: pass
         except Exception: self.status(id,'attention','Cancel from Apple Mail interrupted; check Scheduled folder'); raise
+        self.release(id,'Cancelled from Apple Mail')
+    def retract(self,j):
+        with Mail(self.account(j['account'])) as m:
+            try: uid,_=m.scheduled(j['id'])
+            except Missing: pass
+            else: m.delete(uid)
+        self.release(j['id'],'Superseded by a retry from Apple Mail')
+    def release(self,id,note):
         # Frees Message-ID and compose session so the same message can be sent normally or rescheduled.
-        self.db.execute("UPDATE jobs SET status='cancelled',note='Cancelled from Apple Mail',mid='cancelled:'||id||':'||mid,client_key=NULL WHERE id=?",(id,))
+        self.db.execute("UPDATE jobs SET status='cancelled',note=?,mid='cancelled:'||id||':'||mid,client_key=NULL WHERE id=?",(note,id))

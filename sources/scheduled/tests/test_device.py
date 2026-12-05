@@ -1,7 +1,7 @@
-import base64, json, pathlib, tempfile, time, unittest, uuid
+import base64, json, pathlib, re, tempfile, time, unittest, uuid
 from unittest.mock import patch
-from scheduler import Store, Problem, clean, digest, envelope, parse
-from fake_mail import FakeServer
+from scheduler import Mail, Missing, Store, Problem, clean, digest, envelope, parse
+from fake_mail import FakeMail, FakeServer
 
 RAW = (b'From: Me <me@example.com>\nTo: to@example.com\nCc: cc@example.com\nSubject: Hello\n'
        b'Message-ID: <abc@example.com>\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=X\n\n'
@@ -105,6 +105,70 @@ class DeviceTests(unittest.TestCase):
         self.assertIn(b'Bcc: hidden@example.com', sent)
         self.assertNotIn(b'X-Umbrel', sent)
         self.assertEqual(self.server.boxes['Scheduled'], {})
+
+    def test_retry_recovers_incomplete_handoff(self):
+        req = self.request()
+        with patch.object(FakeMail, 'scheduled', side_effect=Missing('No longer in Scheduled')):
+            with self.assertRaises(Missing): self.s.ingest(req)
+        stray = self.s.one('SELECT * FROM jobs')
+        self.assertEqual(stray['status'], 'attention')
+        receipt = self.s.ingest(req)
+        self.assertEqual(len(self.server.boxes['Scheduled']), 1)
+        self.assertEqual(self.s.device_job(receipt['id'])['stored'], True)
+        old = self.s.one('SELECT status, client_key FROM jobs WHERE id=?', (stray['id'],))
+        self.assertEqual((old['status'], old['client_key']), ('cancelled', None))
+
+    def test_other_attention_still_blocks_retry(self):
+        req = self.request()
+        receipt = self.s.ingest(req)
+        self.s.status(receipt['id'], 'attention', 'Delivery interrupted')
+        with self.assertRaises(Problem): self.s.ingest(req)
+
+
+class HeaderBlindIMAP:
+    """Mimics Zoho: UID SEARCH HEADER never matches, everything else works."""
+
+    def __init__(self, messages):
+        self.messages = messages
+
+    def select(self, box, readonly=False):
+        return 'OK', [b'1']
+
+    def response(self, code):
+        return code, [b'7']
+
+    def uid(self, command, *args):
+        if command == 'SEARCH':
+            return 'OK', [b'' if 'HEADER' in args else b' '.join(str(u).encode() for u in self.messages)]
+        uids, spec = args
+        fields = re.search(r'HEADER\.FIELDS \(([^)]*)\)', spec)
+        out = []
+        for uid in uids.split(','):
+            raw = self.messages[int(uid)]
+            if fields:
+                name = fields.group(1)
+                body = f'{name}: {parse(raw).get(name)}\r\n\r\n'.encode() if parse(raw).get(name) else b'\r\n'
+                out += [(f'{uid} (UID {uid} BODY[HEADER.FIELDS ({name})] {{{len(body)}}}'.encode(), body), b')']
+            else:
+                out += [(f'{uid} (UID {uid} FLAGS (\\Seen) BODY[] {{{len(raw)}}}'.encode(), raw), b')']
+        return 'OK', out
+
+
+class HeaderSearchFallbackTests(unittest.TestCase):
+    def mail(self, messages):
+        m = Mail({}); m.c = HeaderBlindIMAP(messages)
+        return m
+
+    def test_scheduled_found_without_header_search(self):
+        mine = b'X-Umbrel-Scheduled-ID: s1\r\nSubject: a\r\n\r\nbody'
+        other = b'X-Umbrel-Scheduled-ID: s2\r\nSubject: b\r\n\r\nbody'
+        self.assertEqual(self.mail({3: other, 9: mine}).scheduled('s1'), (9, mine))
+        with self.assertRaises(Missing): self.mail({3: other}).scheduled('s1')
+
+    def test_sent_guard_found_without_header_search(self):
+        raw = b'Message-ID: <abc@example.com>\r\nSubject: a\r\n\r\nbody'
+        self.assertEqual(self.mail({4: raw}).find('Sent', 'Message-ID', '<abc@example.com>', since=0), [(4, raw)])
+        self.assertEqual(self.mail({4: raw}).find('Sent', 'Message-ID', '<zzz@example.com>', since=0), [])
 
 
 if __name__ == '__main__':
