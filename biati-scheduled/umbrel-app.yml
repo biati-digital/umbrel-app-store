@@ -4,15 +4,18 @@ storage:
   dataRoot: data
 category: automation
 name: Scheduled
-version: "0.1.4"
-tagline: Schedule email from synchronized drafts
+version: "0.2.0"
+tagline: Schedule email from Apple Mail or synchronized drafts
 description: >-
-  Schedule email on your Umbrel using IMAP drafts and SMTP. Scheduled starts
-  suspended with live delivery disabled. Keep Umbrel login enabled and use
-  an HTTPS address trusted by your Mac to connect the Apple Mail companion.
+  Schedule email on your Umbrel using IMAP and SMTP. Pair the Scheduled
+  extension for Apple Mail once, then schedule any message from the clock
+  button in Mail's compose window. Scheduled starts suspended with live
+  delivery disabled. Keep Umbrel login enabled.
 releaseNotes: >-
-  First Biati Community App Store release. Includes an authenticated Umbrel
-  route and persistent storage for the scheduling database and encryption key.
+  Adds Apple Mail pairing: choose Pair Apple Mail in the dashboard and paste
+  the code into the Scheduled extension. Messages scheduled from Mail are
+  stored in the Scheduled folder and confirmed before Mail cancels the send.
+  Removes the old /mail web panel. Your database and encryption key are kept.
 developer: Biati Digital
 website: https://github.com/biati-digital/umbrel-app-store#scheduled
 repo: https://github.com/biati-digital/umbrel-app-store/tree/master/sources/scheduled
