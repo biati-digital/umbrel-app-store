@@ -1,6 +1,6 @@
 version: "3.7"
 
-x-scheduled-image: &scheduled-image ghcr.io/biati-digital/scheduled:0.2.0@sha256:c876bbbd40973e58a82d8e8085d724a967416197fe7bd8901087202751c1f61d
+x-scheduled-image: &scheduled-image ghcr.io/biati-digital/scheduled:0.2.1@sha256:d011967d9422649a358c042b11c578eef6e693aa16850119aadc3aaf5de3f2b0
 
 services:
   app_proxy:

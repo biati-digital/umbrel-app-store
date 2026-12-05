@@ -4,7 +4,7 @@ storage:
   dataRoot: data
 category: automation
 name: Scheduled
-version: "0.2.0"
+version: "0.2.1"
 tagline: Schedule email from Apple Mail or synchronized drafts
 description: >-
   Schedule email on your Umbrel using IMAP and SMTP. Pair the Scheduled
@@ -12,10 +12,10 @@ description: >-
   button in Mail's compose window. Scheduled starts suspended with live
   delivery disabled. Keep Umbrel login enabled.
 releaseNotes: >-
-  Adds Apple Mail pairing: choose Pair Apple Mail in the dashboard and paste
-  the code into the Scheduled extension. Messages scheduled from Mail are
-  stored in the Scheduled folder and confirmed before Mail cancels the send.
-  Removes the old /mail web panel. Your database and encryption key are kept.
+  Fixes scheduling from Apple Mail with Zoho and other IMAP servers that do
+  not support searching by header: the message was stored but reported as
+  missing. Retrying from the same Mail window now replaces a copy left by an
+  interrupted handoff.
 developer: Biati Digital
 website: https://github.com/biati-digital/umbrel-app-store#scheduled
 repo: https://github.com/biati-digital/umbrel-app-store/tree/master/sources/scheduled
