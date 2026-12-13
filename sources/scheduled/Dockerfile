@@ -1,9 +1,10 @@
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13-alpine3.25@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && useradd -u 1000 -m scheduler \
-    && install -d -m 0700 -o 1000 -g 1000 /data /secrets
+RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt \
+    && mkdir -p /data /secrets \
+    && chown 1000:1000 /data /secrets \
+    && chmod 0700 /data /secrets
 COPY scheduler.py app.py index.html ./
 USER 1000:1000
 ENV DATA_DIR=/data SECRET_DIR=/secrets PORT=47821 BIND_HOST=0.0.0.0 PYTHONDONTWRITEBYTECODE=1

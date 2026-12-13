@@ -1,6 +1,6 @@
 import json, pathlib, tempfile, time, unittest
 from unittest.mock import patch
-from scheduler import Store, SafeRetry, Uncertain, Problem, digest, parse, envelope
+from scheduler import Mail, Store, SafeRetry, Uncertain, Problem, digest, parse, envelope
 from fake_mail import FakeServer
 
 ACCOUNT = {'id': 'a', 'paused': False, 'email': 'me@example.com', 'aliases': [], 'sent': 'Sent', 'drafts': 'Drafts', 'name': 'Me'}
@@ -14,6 +14,20 @@ def draft(due_ms, mid=b'<d1@example.com>', subject=b'Later'):
 
 
 class DraftTests(unittest.TestCase):
+    def test_mailbox_scan_streams_message_bodies(self):
+        mail = Mail.__new__(Mail)
+        reads = []
+        mail.select = lambda box: 1
+        mail.search = lambda *args: [b'1', b'2']
+        mail.header_values = lambda ids, header: [(b'1', 'first'), (b'2', 'second')]
+        mail.fetch_in = lambda box, uid: reads.append(uid) or b'message'
+        messages = mail.with_header('Drafts', 'X-Macos-Native-Send-At')
+        self.assertEqual(reads, [])
+        self.assertEqual(next(messages), (1, 'first', b'message'))
+        self.assertEqual(reads, [b'1'])
+        self.assertEqual(next(messages), (2, 'second', b'message'))
+        self.assertEqual(reads, [b'1', b'2'])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); p = pathlib.Path(self.tmp.name)
         self.s = Store(p / 'data', p / 'secrets')

@@ -99,6 +99,15 @@ class ReminderTests(unittest.TestCase):
         self.assertEqual(len(self.server.boxes['Remind Me']), 1)
         self.assertEqual(self.store.rows('SELECT status FROM reminders')[0]['status'], 'attention')
 
+    def test_completed_history_keeps_50_and_unresolved_returns(self):
+        for n in range(60):
+            self.store.db.execute("INSERT INTO reminders(account,mid,at,status) VALUES(?,?,?,'returned')",
+                                  ('a', f'<old-{n}@example.com>', n))
+        self.store.db.execute("INSERT INTO reminders(account,mid,at,status) VALUES('a','<review@example.com>',61,'attention')")
+        self.store.prune_history()
+        self.assertEqual(self.store.one("SELECT count(*) AS n FROM reminders WHERE status='returned'")['n'], 50)
+        self.assertEqual(self.store.one("SELECT status FROM reminders WHERE mid='<review@example.com>'")['status'], 'attention')
+
 
 if __name__ == '__main__':
     unittest.main()

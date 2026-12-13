@@ -57,4 +57,14 @@ class TestSafety(unittest.TestCase):
    self.assertEqual(self.status(),'attention'); d.assert_called_once()
  def test_recovery_sending(self):
   self.s.status('test','sending'); self.s.db.close(); self.s.lockfile.close(); p=pathlib.Path(self.tmp.name); self.s=Store(p/'data',p/'secrets'); self.assertEqual(self.status(),'uncertain')
+ def test_completed_history_keeps_50_and_unresolved_jobs(self):
+  for n in range(60):
+   self.s.db.execute("INSERT INTO jobs(id,account,mid,hash,subject,due,status,note) VALUES(?,?,?,?,?,?,?,?)",(f'old-{n}','a',f'<old-{n}@example.com>','','',n,'sent','SMTP accepted; cleanup complete'))
+  self.s.db.execute("INSERT INTO jobs(id,account,mid,hash,subject,due,status,note) VALUES('review','a','<review@example.com>','','',0,'attention','Review required')")
+  self.s.prune_history()
+  self.assertEqual(self.s.one("SELECT count(*) AS n FROM jobs WHERE status='sent'")['n'],50)
+  self.assertEqual(self.s.one("SELECT status FROM jobs WHERE id='review'")['status'],'attention')
+  self.assertEqual(self.status(),'scheduled')
+  self.assertEqual(self.s.rows("SELECT id FROM jobs WHERE id='old-59'"),[{'id':'old-59'}])
+  self.assertEqual(self.s.rows("SELECT id FROM jobs WHERE id='old-0'"),[])
 if __name__=='__main__': unittest.main()

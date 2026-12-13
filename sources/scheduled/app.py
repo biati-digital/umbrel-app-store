@@ -55,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
             p=json.loads(self.rfile.read(length) or b'{}')
         if self.command=='POST' and path=='/api/settings' and p.get('key')=='suspended' and p.get('value') is True: PAUSE_REQUESTED.set()
         with LOCK:
-            if path=='/api/status' and self.command=='GET': result={'accounts':STORE.accounts(),'jobs':STORE.rows('SELECT * FROM jobs ORDER BY due DESC'),'reminders':STORE.rows('SELECT * FROM reminders ORDER BY at DESC LIMIT 100'),'suspended':STORE.setting('suspended'),'live':STORE.setting('live')}
+            if path=='/api/status' and self.command=='GET': result={'accounts':STORE.accounts(),'jobs':STORE.rows('SELECT * FROM jobs ORDER BY due DESC'),'reminders':STORE.rows('SELECT * FROM reminders ORDER BY at DESC'),'suspended':STORE.setting('suspended'),'live':STORE.setting('live')}
             elif self.command=='POST' and path=='/api/account/test': result=STORE.test_account(p)
             elif self.command=='POST' and path=='/api/account': result={'id':STORE.save_account(p)}
             elif self.command=='POST' and path=='/api/account/pause': STORE.db.execute('UPDATE accounts SET paused=? WHERE id=?',(int(bool(p['paused'])),p['id'])); result={'ok':True}

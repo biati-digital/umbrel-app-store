@@ -38,3 +38,8 @@ The app starts suspended with live delivery disabled. When moving from a
 standalone installation, preserve both `scheduler.sqlite` and `master.key`
 and stop the old instance before starting the new one with its data. Uninstalling
 Scheduled removes the app's data from Umbrel.
+
+The SQLite file stores accounts, encrypted IMAP/SMTP credentials, settings,
+active delivery state and up to 50 completed deliveries and reminder returns
+each. The encryption key is stored separately in `master.key`. Entries that
+still require review remain until resolved.

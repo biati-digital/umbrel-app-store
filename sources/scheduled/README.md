@@ -40,3 +40,9 @@ still need Thunderbird's check or must be rescheduled.
 Reminder returns use IMAP and therefore happen even with live SMTP disabled.
 Global or account suspension stops both scans. Mailbox moves are not atomic;
 test with a disposable account before relying on the workflow.
+
+The dashboard and SQLite database retain the latest 50 completed deliveries
+and 50 completed reminder returns. Active deliveries and entries needing manual
+review stay until resolved, so pruning cannot trigger another SMTP attempt or
+hide an interrupted mailbox move. Accounts, encrypted credentials and settings
+remain in SQLite; `/secrets/master.key` holds the separate encryption key.

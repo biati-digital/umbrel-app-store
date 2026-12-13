@@ -174,13 +174,14 @@ class Mail:
             if str(parse(raw).get(header,''))==value: out.append((int(uid),raw))
         return out
     def with_header(self,box,header):
-        # Every undeleted message in box carrying header, as (uid, value, raw); headers read directly for Zoho.
-        self.select(box); ids=self.search('UNDELETED'); out=[]
-        for uid,value in self.header_values(ids,header) if ids else []:
-            if not value: continue
-            try: out.append((int(uid),value,self.fetch(uid)))
-            except Missing: continue
-        return out
+        self.select(box); ids=self.search('UNDELETED')
+        for offset in range(0,len(ids),100):
+            self.select(box)
+            headers=self.header_values(ids[offset:offset+100],header)
+            for uid,value in headers:
+                if not value: continue
+                try: yield int(uid),value,self.fetch_in(box,uid)
+                except Missing: continue
     def fetch_in(self,box,uid):
         self.select(box); return self.fetch(uid)
     def delete_in(self,box,uid):
@@ -297,7 +298,12 @@ class Store:
         if 'client_key' not in columns: self.db.execute('ALTER TABLE jobs ADD COLUMN client_key TEXT')
         if 'source' not in columns: self.db.execute('ALTER TABLE jobs ADD COLUMN source TEXT')
         self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS jobs_client_key ON jobs(client_key) WHERE client_key IS NOT NULL')
+        self.prune_history()
     def rows(self,sql,args=()): return [dict(x) for x in self.db.execute(sql,args)]
+    def prune_history(self):
+        completed="status='cancelled' OR (status='sent' AND note IN ('SMTP accepted; cleanup complete','Sent from Drafts; filed in Sent'))"
+        self.db.execute(f'DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE {completed} ORDER BY rowid DESC LIMIT -1 OFFSET 50)')
+        self.db.execute("DELETE FROM reminders WHERE rowid IN (SELECT rowid FROM reminders WHERE status='returned' ORDER BY rowid DESC LIMIT -1 OFFSET 50)")
     def one(self,sql,args=()):
         r=self.rows(sql,args)
         if not r: raise Problem('Not found')
@@ -332,7 +338,9 @@ class Store:
         self.db.execute('INSERT INTO accounts VALUES(?,?,?,0) ON CONFLICT(id) DO UPDATE SET config=excluded.config,vault=excluded.vault,paused=1',(id,json.dumps(a),enc)); return id
     def accounts(self):
         return [{'remind_folder':'Remind Me',**json.loads(r['config']),'id':r['id'],'paused':bool(r['paused'])} for r in self.rows('SELECT id,config,paused FROM accounts')]
-    def status(self,id,status,note='',retry=0): self.db.execute('UPDATE jobs SET status=?,note=?,retry=? WHERE id=?',(status,note,retry,id))
+    def status(self,id,status,note='',retry=0):
+        self.db.execute('UPDATE jobs SET status=?,note=?,retry=? WHERE id=?',(status,note,retry,id))
+        if status=='cancelled' or (status=='sent' and note in ('SMTP accepted; cleanup complete','Sent from Drafts; filed in Sent')): self.prune_history()
     def schedule(self,aid,uid,validity,due,expected_hash):
         a=self.account(aid); sid=str(uuid.uuid4()); mid=f'<{sid}@umbrel-scheduler.invalid>'
         if due<=now(): raise Problem('Choose a future time')
@@ -522,10 +530,9 @@ class Store:
     def return_reminders(self,aid):
         a=self.account(aid)
         with Mail(a) as m:
-            try: found=m.with_header(a['remind_folder'],'X-Macos-Native-Remind-At')
+            try: source_validity=m.select(a['remind_folder'])
             except Problem: return
-            source_validity=m.select(a['remind_folder'])
-            for uid,_,raw in found:
+            for uid,_,raw in m.with_header(a['remind_folder'],'X-Macos-Native-Remind-At'):
                 if PAUSE_REQUESTED.is_set(): break
                 msg=parse(raw); at=header_time(msg,'X-Macos-Native-Remind-At')
                 back_values=msg.get_all('X-Macos-Native-Remind-Back',[])
@@ -552,8 +559,10 @@ class Store:
                     if m.fetch_in(a['remind_folder'],uid)!=raw: raise Ambiguous('Reminder changed during return')
                     m.delete_in(a['remind_folder'],uid)
                     self.db.execute("UPDATE reminders SET status='returned',note='Returned unread' WHERE account=? AND mid=? AND at=?",(aid,mid,at))
+                    self.prune_history()
                 except Exception as e:
                     self.db.execute("UPDATE reminders SET status='attention',note=? WHERE account=? AND mid=? AND at=?",(str(e)[:160],aid,mid,at))
     def release(self,id,note):
         # Free Message-ID so a cancelled message can be scheduled again.
         self.db.execute("UPDATE jobs SET status='cancelled',note=?,mid='cancelled:'||id||':'||mid,client_key=NULL WHERE id=?",(note,id))
+        self.prune_history()
