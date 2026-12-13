@@ -4,17 +4,17 @@ storage:
   dataRoot: data
 category: automation
 name: Scheduled
-version: "0.3.0"
+version: "0.3.1"
 tagline: Schedule Thunderbird email and return reminders
 description: >-
   Send Thunderbird drafts scheduled for later through IMAP and SMTP, and
   return due Remind Me messages to their original folder as unread. Scheduled
   starts suspended with live delivery disabled. Keep Umbrel login enabled.
 releaseNotes: >-
-  Supports X-Macos-Native-Send-At and Remind Me headers from macos-native.
-  Due reminders return to their original folder as unread. Configure the
-  Remind Me mailbox and turn off the corresponding checks in macos-native
-  when Scheduled handles them.
+  Reduces the container image size and scans mailboxes one message at a time
+  to limit memory peaks. Keeps the latest 50 completed deliveries and 50
+  completed reminder returns while retaining active and unresolved entries.
+  Accounts and encrypted credentials remain in SQLite.
 developer: Biati Digital
 website: https://github.com/biati-digital/umbrel-app-store#scheduled
 repo: https://github.com/biati-digital/umbrel-app-store/tree/master/sources/scheduled
