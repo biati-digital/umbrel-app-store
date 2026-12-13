@@ -7,6 +7,7 @@ class FakeServer:
         self.next_uid = 1
         self.rewrite = lambda raw: raw
         self.fail_delete = 0
+        self.unread = set()
 
     def mail(self, account):
         return FakeMail(self)
@@ -26,6 +27,17 @@ class FakeMail:
         if name not in self.server.boxes:
             raise Problem('IMAP operation failed')
         return self.server.boxes[name]
+
+    def select(self, box, readonly=False):
+        self.box(box)
+        self.selected = box
+        return 1
+
+    def fetch(self, uid):
+        return self.fetch_in(self.selected, uid)
+
+    def mark_unread(self, uid):
+        self.server.unread.add(uid)
 
     def ensure(self):
         self.server.boxes.setdefault('Scheduled', {})

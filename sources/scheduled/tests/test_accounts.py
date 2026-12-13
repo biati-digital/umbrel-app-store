@@ -36,3 +36,9 @@ class AccountTests(unittest.TestCase):
     def test_update_retains_id_and_pauses(self):
         with patch('scheduler.Mail'),patch('scheduler.smtp_connect'):
             aid=self.s.save_account(CONFIG); self.assertEqual(self.s.save_account(dict(id=aid,smtp_password='new-secret')),aid); self.assertTrue(self.s.account(aid)['paused']); self.assertEqual(self.s.account(aid)['smtp_password'],'new-secret')
+    def test_existing_account_gets_remind_folder_default(self):
+        with patch('scheduler.Mail'),patch('scheduler.smtp_connect'):
+            aid=self.s.save_account(CONFIG)
+            self.s.db.execute("UPDATE accounts SET config=json_remove(config,'$.remind_folder') WHERE id=?",(aid,))
+            self.assertEqual(self.s.account(aid)['remind_folder'],'Remind Me')
+            self.assertEqual(self.s.accounts()[0]['remind_folder'],'Remind Me')

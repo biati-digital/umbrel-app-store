@@ -1,6 +1,6 @@
 import json, pathlib, tempfile, time, unittest
 from unittest.mock import patch
-from scheduler import Store, SafeRetry, Uncertain, parse, envelope
+from scheduler import Store, SafeRetry, Uncertain, Problem, digest, parse, envelope
 from fake_mail import FakeServer
 
 ACCOUNT = {'id': 'a', 'paused': False, 'email': 'me@example.com', 'aliases': [], 'sent': 'Sent', 'drafts': 'Drafts', 'name': 'Me'}
@@ -9,7 +9,7 @@ ACCOUNT = {'id': 'a', 'paused': False, 'email': 'me@example.com', 'aliases': [],
 def draft(due_ms, mid=b'<d1@example.com>', subject=b'Later'):
     return (b'From: Me <me@example.com>\r\nTo: to@example.com\r\nBcc: hidden@example.com\r\nSubject: ' + subject +
             b'\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: ' + mid +
-            b'\r\nX-Halo-Send-At: ' + str(due_ms).encode() + b'\r\nX-Mozilla-Draft-Info: internal/draft; vcard=0\r\n'
+            b'\r\nX-Macos-Native-Send-At: ' + str(due_ms).encode() + b'\r\nX-Mozilla-Draft-Info: internal/draft; vcard=0\r\n'
             b'X-Identity-Key: id1\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nHello\r\n')
 
 
@@ -45,13 +45,13 @@ class DraftTests(unittest.TestCase):
         self.s.scan_drafts(); self.s.scan_drafts()
         self.d.assert_called_once()
         sent_raw = self.d.call_args.args[1]
-        self.assertNotIn(b'X-Halo-Send-At', sent_raw); self.assertNotIn(b'X-Mozilla', sent_raw); self.assertNotIn(b'X-Identity-Key', sent_raw)
+        self.assertNotIn(b'X-Macos-Native-Send-At', sent_raw); self.assertNotIn(b'X-Mozilla', sent_raw); self.assertNotIn(b'X-Identity-Key', sent_raw)
         self.assertNotIn(b'2024', sent_raw)
         self.assertEqual(envelope(sent_raw, ACCOUNT)[1], ['to@example.com', 'hidden@example.com'])
         self.assertEqual(self.server.boxes['Drafts'], {})
         (copy,) = self.server.boxes['Sent'].values()
         self.assertEqual(str(parse(copy)['Message-ID']), '<d1@example.com>')
-        self.assertNotIn(b'X-Halo-Send-At', copy)
+        self.assertNotIn(b'X-Macos-Native-Send-At', copy)
         self.assertEqual((self.job()['status'], self.job()['note']), ('sent', 'Sent from Drafts; filed in Sent'))
 
     def test_dry_run_and_suspend_never_send(self):
@@ -125,9 +125,17 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.job()['note'], 'Sent from Drafts; filed in Sent')
 
     def test_unscheduled_drafts_ignored(self):
-        self.add(draft(0).replace(b'X-Halo-Send-At: 0\r\n', b''))
+        self.add(draft(0).replace(b'X-Macos-Native-Send-At: 0\r\n', b''))
         self.add(draft('soon'))
         self.s.scan_drafts()
+        self.assertEqual(self.s.rows('SELECT * FROM jobs'), [])
+
+    def test_dashboard_does_not_move_a_native_scheduled_draft(self):
+        raw = draft(int(time.time() + 3600) * 1000)
+        uid = self.add(raw)
+        with self.assertRaises(Problem):
+            self.s.schedule('a', uid, 1, int(time.time()) + 7200, digest(raw))
+        self.assertIn(uid, self.server.boxes['Drafts'])
         self.assertEqual(self.s.rows('SELECT * FROM jobs'), [])
 
 

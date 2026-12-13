@@ -1,6 +1,6 @@
 import unittest, tempfile, pathlib, uuid, time
 from unittest.mock import patch, MagicMock
-from scheduler import Store, clean, envelope, digest, Problem, Missing, Ambiguous, Uncertain, SafeRetry, deliver
+from scheduler import Store, clean, envelope, digest, Problem, Missing, Ambiguous, Uncertain, SafeRetry, PermanentFailure, deliver
 RAW=b'From: me@example.com\r\nTo: to@example.com\r\nBcc: hidden@example.com\r\nMessage-ID: <test@example.com>\r\nSubject: Example\r\nX-Umbrel-Scheduled-ID: test\r\nContent-Type: text/plain\r\n\r\nhello\r\n'
 class TestSafety(unittest.TestCase):
  def setUp(self):
@@ -47,8 +47,14 @@ class TestSafety(unittest.TestCase):
  def test_recipient_refusal_no_data(self):
   with patch('scheduler.smtp_connect') as c:
    c.return_value.mail.return_value=(250,b'ok'); c.return_value.rcpt.side_effect=[(250,b'ok'),(550,b'no')]
-   with self.assertRaises(SafeRetry): deliver(self.s.account('a'),RAW,lambda:None)
+   with self.assertRaises(PermanentFailure): deliver(self.s.account('a'),RAW,lambda:None)
    c.return_value.data.assert_not_called()
+ def test_permanent_failure_never_retries(self):
+  self.enable()
+  with patch('scheduler.Mail') as m,patch('scheduler.deliver',side_effect=PermanentFailure('Rejected')) as d:
+   im=m.return_value.__enter__.return_value; im.scheduled.return_value=(1,RAW); im.find.return_value=[]
+   self.s.tick(); self.s.tick()
+   self.assertEqual(self.status(),'attention'); d.assert_called_once()
  def test_recovery_sending(self):
   self.s.status('test','sending'); self.s.db.close(); self.s.lockfile.close(); p=pathlib.Path(self.tmp.name); self.s=Store(p/'data',p/'secrets'); self.assertEqual(self.status(),'uncertain')
 if __name__=='__main__': unittest.main()

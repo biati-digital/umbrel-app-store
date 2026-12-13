@@ -7,8 +7,6 @@ services:
     environment:
       APP_HOST: biati-scheduled_server_1
       APP_PORT: 47821
-      # Only the bearer-authenticated Apple Mail API bypasses Umbrel login.
-      PROXY_AUTH_WHITELIST: "/device/v1/*"
     networks: [default, scheduled_private]
 
   # Bind mounts can be created by the host with a different owner.

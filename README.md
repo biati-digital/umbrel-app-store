@@ -27,10 +27,12 @@ On umbrelOS 1.7.3, the native app proxy listens over HTTP at
 authentication and has a certificate trusted by your Mac. This release uses
 the legacy app proxy in umbrelOS 1.7.3.
 
-To schedule from Apple Mail, open Scheduled, choose **Pair Apple Mail**, and
-paste the code into the clock button of a new message in Mail, together with
-the Scheduled address. Only `/device/v1/*` bypasses the Umbrel login, and it
-requires that pairing code.
+To use Thunderbird Send Later, configure the account's Drafts mailbox in
+Scheduled and disable **Send Later check** in macos-native. Scheduled reads
+`X-Macos-Native-Send-At`, sends due drafts through SMTP, and files them in Sent.
+For Remind Me, configure the actual **Remind Me mailbox** name and disable
+**Remind Me check** in macos-native. Due messages return to the folder recorded
+in `X-Macos-Native-Remind-Back` and are marked unread.
 
 The app starts suspended with live delivery disabled. When moving from a
 standalone installation, preserve both `scheduler.sqlite` and `master.key`

@@ -1,4 +1,5 @@
-import os, base64, sqlite3, json, time, uuid, hashlib, imaplib, smtplib, ssl, re, contextlib, threading, email, email.policy, email.utils, fcntl, secrets, hmac
+import os, base64, sqlite3, json, time, uuid, hashlib, imaplib, smtplib, ssl, re, contextlib, threading, email, email.policy, email.utils, fcntl, secrets
+from urllib.parse import unquote
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from datetime import datetime
@@ -10,6 +11,7 @@ class Missing(Problem): pass
 class Ambiguous(Problem): pass
 class Uncertain(Problem): pass
 class SafeRetry(Problem): pass
+class PermanentFailure(Problem): pass
 
 def private_file(path,n):
     if not path.exists():
@@ -24,7 +26,7 @@ def clean(raw, add=None):
     head, sep, body=raw.partition(b'\r\n\r\n')
     if not sep: raise Problem('Malformed MIME message')
     fields=re.split(br'\r\n(?![ \t])',head)
-    remove={b'bcc',b'resent-bcc',b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version',b'x-halo-send-at'} if add is None else {b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version',b'x-halo-send-at'}
+    remove={b'bcc',b'resent-bcc',b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version',b'x-macos-native-send-at',b'x-halo-send-at'} if add is None else {b'x-umbrel-scheduled-id',b'x-umbrel-scheduled-at',b'x-umbrel-schedule-version',b'x-macos-native-send-at',b'x-halo-send-at'}
     # Bcc is retained in the private scheduled copy, never in SMTP DATA.
     if add is not None and 'Message-ID' in add: remove.add(b'message-id')
     fields=[f for f in fields if f.split(b':',1)[0].lower() not in remove and not (add is None and f.split(b':',1)[0].lower().startswith(b'x-mozilla-'))]
@@ -67,14 +69,23 @@ def envelope(raw,account):
     if not recipients or any(not x.isascii() or '@' not in x or '\n' in x or '\r' in x for x in recipients+[sender[0][1]]): raise Problem('Missing or unsupported SMTP addresses')
     return sender[0][1],recipients
 
-ADDRESS=re.compile(r'[^\s<>(),;:"\\@]+@[^\s<>(),;:"\\@]+')
 def normalize_crlf(raw): return re.sub(rb'\r\n|\r|\n',b'\r\n',raw)
-def token_hash(token): return hashlib.sha256(token.encode()).hexdigest()
+def reminder_content(raw):
+    head,sep,body=raw.partition(b'\r\n\r\n')
+    if not sep: raise Problem('Malformed reminder message')
+    fields=re.split(br'\r\n(?![ \t])',head)
+    fields=[f for f in fields if f.split(b':',1)[0].lower() not in (b'x-macos-native-remind-at',b'x-macos-native-remind-back')]
+    return b'\r\n'.join(fields)+sep+body
 
-HANDOFF_INCOMPLETE='Apple Mail handoff incomplete'
-DRAFT_HEADER='X-Halo-Send-At'
+def header_time(message,name):
+    values=message.get_all(name,[])
+    if len(values)!=1 or not re.fullmatch(r'[0-9]{12,16}',str(values[0]).strip()): return None
+    value=int(str(values[0]).strip())
+    return value if value>0 else None
+
+DRAFT_HEADER='X-Macos-Native-Send-At'
 DRAFT_PENDING=('draft-waiting','draft-retry')
-DRAFT_ONLY_FIELDS={b'x-halo-send-at',b'x-identity-key',b'x-account-key',b'date'}
+DRAFT_ONLY_FIELDS={b'x-macos-native-send-at',b'x-halo-send-at',b'x-identity-key',b'x-account-key',b'date'}
 def draft_outgoing(raw):
     # Thunderbird (halo.spaces) drafts: drop client bookkeeping and date the message at send time.
     head,sep,body=normalize_crlf(raw).partition(b'\r\n\r\n')
@@ -92,6 +103,27 @@ def written_at(raw):
     except Exception: return now()-30*86400
 
 def quote(s): return '"'+s.replace('\\','\\\\').replace('"','\\"')+'"'
+def mailbox_arg(name):
+    out=[]; pending=[]
+    def flush():
+        if pending:
+            encoded=base64.b64encode(''.join(pending).encode('utf-16-be')).rstrip(b'=').replace(b'/',b',').decode('ascii')
+            out.append('&'+encoded+'-'); pending.clear()
+    i=0
+    while i<len(name):
+        char=name[i]
+        if char=='&':
+            match=re.match(r'&(?:[A-Za-z0-9+,]+)?-',name[i:])
+            flush()
+            if match:
+                out.append(match.group()); i+=len(match.group()); continue
+            out.append('&-')
+        elif 0x20<=ord(char)<=0x7e:
+            flush(); out.append(char)
+        else: pending.append(char)
+        i+=1
+    flush()
+    return quote(''.join(out))
 class Mail:
     def __init__(self,a): self.a=a
     def __enter__(self):
@@ -105,7 +137,7 @@ class Mail:
         if result[0]!='OK': raise Problem('IMAP operation failed')
         return result[1]
     def select(self,box,readonly=False):
-        self.ok(self.c.select(quote(box),readonly=readonly))
+        self.ok(self.c.select(mailbox_arg(box),readonly=readonly))
         vals=self.c.response('UIDVALIDITY')[1]
         if not vals or not vals[0]: raise Problem('Missing UIDVALIDITY')
         return int(vals[0])
@@ -162,7 +194,18 @@ class Mail:
         status,_=self.c.select('"Scheduled"')
         if status!='OK': self.ok(self.c.create('"Scheduled"')); self.select('Scheduled')
         self.ok(self.c.subscribe('"Scheduled"'))
-    def append(self,box,raw,flags=None): self.ok(self.c.append(quote(box),flags,None,raw))
+    def append(self,box,raw,flags=None): self.ok(self.c.append(mailbox_arg(box),flags,None,raw))
+    def flags(self,uid):
+        data=self.ok(self.c.uid('FETCH',str(int(uid)),'(UID FLAGS)'))
+        for item in data:
+            row=item[0] if isinstance(item,tuple) else item
+            if not isinstance(row,bytes): continue
+            match=re.search(br'FLAGS \(([^)]*)\)',row)
+            if match: return match.group(1).split()
+        raise Problem('Could not verify IMAP flags')
+    def mark_unread(self,uid):
+        self.ok(self.c.uid('STORE',str(int(uid)),'-FLAGS.SILENT','(\\Seen)'))
+        if any(flag.lower()==b'\\seen' for flag in self.flags(uid)): raise Problem('Returned message is still read')
     def delete(self,uid):
         self.ok(self.c.uid('STORE',str(uid),'+FLAGS.SILENT','(\\Deleted)'))
         if 'UIDPLUS' in self.c.capabilities: self.ok(self.c.uid('EXPUNGE',str(uid)))
@@ -204,25 +247,35 @@ def test_connections(a):
 def deliver(a,raw,final):
     sender,rcpts=envelope(raw,a); payload=clean(raw)
     try: c=smtp_connect(a)
+    except smtplib.SMTPResponseException as e:
+        if 500<=e.smtp_code<600: raise PermanentFailure('SMTP authentication or connection rejected permanently') from e
+        raise SafeRetry('SMTP connection/authentication failed') from e
     except Exception as e: raise SafeRetry('SMTP connection/authentication failed') from e
     try:
         code,_=c.mail(sender)
-        if code!=250: raise SafeRetry('MAIL FROM refused')
+        if code!=250:
+            if 500<=code<600: raise PermanentFailure('MAIL FROM rejected permanently')
+            raise SafeRetry('MAIL FROM refused')
         for rcpt in rcpts:
             code,_=c.rcpt(rcpt)
-            if code not in (250,251): raise SafeRetry('Recipient refused; no DATA sent')
+            if code not in (250,251):
+                if 500<=code<600: raise PermanentFailure('Recipient rejected permanently; no DATA sent')
+                raise SafeRetry('Recipient refused; no DATA sent')
         final() # Fresh IMAP verification after SMTP envelope, directly before DATA.
         try: code,_=c.data(payload)
         except smtplib.SMTPDataError as e:
-            if 400<=e.smtp_code<600: raise SafeRetry('SMTP explicitly rejected DATA') from e
+            if 500<=e.smtp_code<600: raise PermanentFailure('SMTP permanently rejected DATA') from e
+            if 400<=e.smtp_code<500: raise SafeRetry('SMTP explicitly rejected DATA') from e
             raise Uncertain('Unknown DATA outcome') from e
         except Exception as e: raise Uncertain('Connection lost during DATA') from e
         if code!=250:
-            if 400<=code<600: raise SafeRetry('SMTP explicitly rejected DATA')
+            if 500<=code<600: raise PermanentFailure('SMTP permanently rejected DATA')
+            if 400<=code<500: raise SafeRetry('SMTP explicitly rejected DATA')
             raise Uncertain('Unexpected SMTP response')
-    except (SafeRetry,Uncertain,Missing,Ambiguous,Problem): raise
+    except Problem: raise
     except Exception as e: raise Uncertain('Unknown SMTP stage') from e
-    finally: c.close()
+    finally:
+        with contextlib.suppress(Exception): c.close()
 
 class Store:
     def __init__(self,root=ROOT,secret=SECRET):
@@ -237,8 +290,9 @@ class Store:
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v INTEGER NOT NULL);
         INSERT OR IGNORE INTO settings VALUES('suspended',1),('live',0);
         UPDATE jobs SET status='uncertain',note='Restart during SMTP; do not retry' WHERE status='sending';
-        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, last_seen INTEGER);
+        CREATE TABLE IF NOT EXISTS reminders(account TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', PRIMARY KEY(account,mid,at));
         UPDATE jobs SET status='attention',note='Interrupted scheduling/editing; manual review' WHERE status IN ('staging','editing');''')
+        self.db.execute("UPDATE reminders SET status='attention',note='Interrupted return; review both folders' WHERE status='staging'")
         columns={r['name'] for r in self.rows('PRAGMA table_info(jobs)')}
         if 'client_key' not in columns: self.db.execute('ALTER TABLE jobs ADD COLUMN client_key TEXT')
         if 'source' not in columns: self.db.execute('ALTER TABLE jobs ADD COLUMN source TEXT')
@@ -250,13 +304,16 @@ class Store:
         return r[0]
     def setting(self,k): return bool(self.one('SELECT v FROM settings WHERE k=?',(k,))['v'])
     def account(self,id):
-        r=self.one('SELECT * FROM accounts WHERE id=?',(id,)); a=json.loads(r['config']); v=r['vault']; a.update(json.loads(AESGCM(self.key).decrypt(v[:12],v[12:],id.encode()))); a.update(id=id,paused=bool(r['paused'])); return a
+        r=self.one('SELECT * FROM accounts WHERE id=?',(id,)); a=json.loads(r['config']); a.setdefault('remind_folder','Remind Me'); v=r['vault']; a.update(json.loads(AESGCM(self.key).decrypt(v[:12],v[12:],id.encode()))); a.update(id=id,paused=bool(r['paused'])); return a
     def account_config(self,p):
-        id=p.get('id') or str(uuid.uuid4()); old=self.account(id) if p.get('id') else {}; a={**old,**{k:v for k,v in p.items() if k in ['name','email','imap_host','imap_port','imap_user','imap_password','smtp_host','smtp_port','smtp_user','smtp_password','drafts','sent','aliases'] and v!=''}}
+        id=p.get('id') or str(uuid.uuid4()); old=self.account(id) if p.get('id') else {}; a={**old,**{k:v for k,v in p.items() if k in ['name','email','imap_host','imap_port','imap_user','imap_password','smtp_host','smtp_port','smtp_user','smtp_password','drafts','sent','remind_folder','aliases'] and v!=''}}
+        a['remind_folder']=a.get('remind_folder') or 'Remind Me'
         for k in ['name','email','imap_host','imap_user','imap_password','smtp_host','smtp_user','smtp_password','drafts','sent']:
             if not isinstance(a.get(k),str) or not a[k] or any(c in a[k] for c in '\r\n\0'): raise Problem('Missing/invalid '+k)
+        if not isinstance(a['remind_folder'],str) or any(c in a['remind_folder'] for c in '\r\n\0'): raise Problem('Invalid Remind Me mailbox')
         a['imap_port']=int(a.get('imap_port',993)); a['smtp_port']=int(a.get('smtp_port',465)); a['aliases']=a.get('aliases',[])
         if a['drafts']==a['sent'] or 'Scheduled' in (a['drafts'],a['sent']): raise Problem('Distinct mailboxes required')
+        if a['remind_folder'] in (a['drafts'],a['sent'],'Scheduled'): raise Problem('Distinct Remind Me mailbox required')
         if old and any(a[k]!=old[k] for k in ('email','imap_host','imap_port','imap_user')): raise Problem('Mailbox identity cannot change; create another account')
         for row in self.rows('SELECT id FROM accounts WHERE id<>?',(id,)):
             other=self.account(row['id'])
@@ -274,7 +331,7 @@ class Store:
         vault={k:a.pop(k) for k in ('imap_password','smtp_password','imap_user','smtp_user')}; nonce=os.urandom(12); enc=nonce+AESGCM(self.key).encrypt(nonce,json.dumps(vault).encode(),id.encode()); a.pop('id',None); a.pop('paused',None)
         self.db.execute('INSERT INTO accounts VALUES(?,?,?,0) ON CONFLICT(id) DO UPDATE SET config=excluded.config,vault=excluded.vault,paused=1',(id,json.dumps(a),enc)); return id
     def accounts(self):
-        return [{**json.loads(r['config']),'id':r['id'],'paused':bool(r['paused'])} for r in self.rows('SELECT id,config,paused FROM accounts')]
+        return [{'remind_folder':'Remind Me',**json.loads(r['config']),'id':r['id'],'paused':bool(r['paused'])} for r in self.rows('SELECT id,config,paused FROM accounts')]
     def status(self,id,status,note='',retry=0): self.db.execute('UPDATE jobs SET status=?,note=?,retry=? WHERE id=?',(status,note,retry,id))
     def schedule(self,aid,uid,validity,due,expected_hash):
         a=self.account(aid); sid=str(uuid.uuid4()); mid=f'<{sid}@umbrel-scheduler.invalid>'
@@ -285,6 +342,7 @@ class Store:
             if digest(raw)!=expected_hash: raise Problem('Draft changed since listing; reload')
             original=parse(raw); envelope(raw,a)
             if any(str(k).lower().startswith('x-send-later-') for k in original.keys()): raise Problem('Native/other scheduled draft not supported')
+            if original.get_all(DRAFT_HEADER) or original.get_all('X-Halo-Send-At'): raise Problem('This draft is already scheduled in Thunderbird')
             mid=str(original.get('Message-ID') or mid)
             if not re.fullmatch(r'<[^<>\s]+@[^<>\s]+>',mid) or not mid.isascii(): raise Problem('Invalid Message-ID')
             self.db.execute('INSERT INTO jobs(id,account,mid,hash,subject,due,status) VALUES(?,?,?,?,?,?,?)',(sid,aid,mid,'',str(original.get('Subject',''))[:300],due,'staging'))
@@ -335,6 +393,7 @@ class Store:
                 except Exception: self.status(id,'sent','SMTP accepted; cleanup requires review')
         except Missing: self.status(id,'cancelled','No longer in Scheduled')
         except Ambiguous as e: self.status(id,'attention',str(e))
+        except PermanentFailure as e: self.status(id,'attention',str(e))
         except Uncertain: self.status(id,'uncertain','SMTP outcome unknown; never auto-retry')
         except Exception as e:
             if self.one('SELECT status FROM jobs WHERE id=?',(id,))['status']=='sending' and not isinstance(e,(SafeRetry,Problem)):
@@ -392,8 +451,6 @@ class Store:
             if PAUSE_REQUESTED.is_set(): break
             with LOCK: self.run(j['id'])
     def scan_drafts(self):
-        # Drafts marked by halo.spaces "Send Later" (X-Halo-Send-At, epoch ms) are sent straight
-        # from Drafts when due, then filed in Sent and removed from Drafts.
         with LOCK:
             if PAUSE_REQUESTED.is_set() or self.setting('suspended'): return
             ids=[r['id'] for r in self.rows('SELECT id FROM accounts WHERE paused=0')]
@@ -441,6 +498,7 @@ class Store:
             self.finish_draft(m,a,self.one('SELECT * FROM jobs WHERE id=?',(id,)),uid,raw,outgoing)
         except Missing: self.release(id,'Removed from Drafts before sending')
         except Ambiguous as e: self.status(id,'attention',str(e))
+        except PermanentFailure as e: self.status(id,'attention',str(e))
         except Uncertain: self.status(id,'uncertain','SMTP outcome unknown; never auto-retry')
         except Exception as e:
             if self.one('SELECT status FROM jobs WHERE id=?',(id,))['status']=='sending' and not isinstance(e,(SafeRetry,Problem)):
@@ -452,81 +510,50 @@ class Store:
             if m.fetch_in(a['drafts'],uid)!=raw: raise Ambiguous('Draft changed after send')
             m.delete_in(a['drafts'],uid); self.status(j['id'],'sent','Sent from Drafts; filed in Sent')
         except Exception: self.status(j['id'],'sent','SMTP accepted; Sent/Drafts cleanup requires review')
-    def pair(self,name):
-        name=str(name or 'Apple Mail').strip()[:80] or 'Apple Mail'
-        token='sch_'+secrets.token_urlsafe(32)
-        self.db.execute('INSERT INTO devices VALUES(?,?,?,?,NULL)',(str(uuid.uuid4()),name,token_hash(token),now()))
-        return token
-    def devices(self): return self.rows('SELECT id,name,created,last_seen FROM devices ORDER BY created DESC')
-    def revoke(self,id): self.db.execute('DELETE FROM devices WHERE id=?',(id,))
-    def device(self,token):
-        if not isinstance(token,str) or not token.startswith('sch_'): return None
-        rows=self.rows('SELECT id,token_hash FROM devices WHERE token_hash=?',(token_hash(token),))
-        if not rows or not hmac.compare_digest(rows[0]['token_hash'],token_hash(token)): return None
-        self.db.execute('UPDATE devices SET last_seen=? WHERE id=?',(now(),rows[0]['id'])); return rows[0]['id']
-    def sender_account(self,sender):
-        sender=sender.lower(); matches=[a for a in self.accounts() if sender in {a['email'].lower(),*[x.lower() for x in a.get('aliases',[])]}]
-        if len(matches)!=1: raise Problem('The From address is not an account on Scheduled' if not matches else 'The From address matches several accounts')
-        return self.account(matches[0]['id'])
-    def receipt(self,j): return {'id':j['id'],'due':j['due'],'subject':j['subject'],'account':j['account'],'source_sha256':j['source']}
-    def ingest(self,p):
-        # A complete RFC 5322 message produced by Apple Mail at Send time, stored only in IMAP Scheduled.
-        key=str(p.get('session','')); due=int(p['due']); raw=base64.b64decode(p['raw'],validate=True)
-        if not re.fullmatch(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}',key): raise Problem('Invalid compose session')
-        if due<=now()+30: raise Problem('Choose a future time')
-        source=digest(raw)
-        existing=self.rows('SELECT * FROM jobs WHERE client_key=?',(key,))
-        if existing:
-            j=existing[0]
-            if j['source']==source and j['status'] in ('scheduled','retry','paused') and j['due']==due: return self.receipt(j)
-            if j['status']!='attention': raise Problem('This compose window already has a schedule; cancel it first')
-            if not str(j['note']).startswith(HANDOFF_INCOMPLETE): raise Problem('A previous handoff of this message needs review in the Scheduled dashboard')
-            self.retract(j)
-        raw=normalize_crlf(raw); original=parse(raw)
-        bcc=[str(x) for x in p.get('bcc',[])]
-        if any(not ADDRESS.fullmatch(x) or not x.isascii() for x in bcc): raise Problem('Invalid Bcc address')
-        a=self.sender_account(str(p.get('from','')))
-        if any(str(k).lower().startswith('x-send-later-') for k in original.keys()): raise Problem('Native/other scheduled message not supported')
-        mid=str(original.get('Message-ID') or '')
-        if not re.fullmatch(r'<[^<>\s]+@[^<>\s]+>',mid) or not mid.isascii(): raise Problem('Message has no valid Message-ID')
-        sid=str(uuid.uuid4()); add={'X-Umbrel-Scheduled-ID':sid,'X-Umbrel-Scheduled-At':datetime.fromtimestamp(due,__import__('datetime').timezone.utc).isoformat()}
-        if bcc and not original.get_all('Bcc'): add={'Bcc':',\r\n '.join(bcc),**add}
-        scheduled=clean(raw,add); envelope(scheduled,a)
+    def scan_reminders(self):
+        with LOCK:
+            if PAUSE_REQUESTED.is_set() or self.setting('suspended'): return
+            ids=[r['id'] for r in self.rows('SELECT id FROM accounts WHERE paused=0')]
+        for aid in ids:
+            if PAUSE_REQUESTED.is_set(): break
+            with LOCK:
+                try: self.return_reminders(aid)
+                except Exception: pass
+    def return_reminders(self,aid):
+        a=self.account(aid)
         with Mail(a) as m:
-            if m.find(a['sent'],'Message-ID',mid,written_at(raw)): raise Problem('This message is already in Sent')
-            try: self.db.execute('INSERT INTO jobs(id,account,mid,hash,subject,due,status,client_key,source) VALUES(?,?,?,?,?,?,?,?,?)',(sid,a['id'],mid,'',str(original.get('Subject',''))[:300],due,'staging',key,source))
-            except sqlite3.IntegrityError: raise Problem('This message is already scheduled')
-            try:
-                m.ensure(); m.append('Scheduled',scheduled,'(\\Seen)'); _,remote=m.scheduled(sid)
-                check_stored(scheduled,remote); envelope(remote,a)
-                self.db.execute('UPDATE jobs SET hash=?,status=?,note=? WHERE id=?',(digest(remote),'scheduled','Stored from Apple Mail',sid))
-            except Exception:
-                self.status(sid,'attention',HANDOFF_INCOMPLETE+'; check Scheduled folder'); raise
-        return self.receipt(self.one('SELECT * FROM jobs WHERE id=?',(sid,)))
-    def device_job(self,id):
-        j=self.one('SELECT * FROM jobs WHERE id=? AND client_key IS NOT NULL',(id,)); stored=False
-        if j['status'] in ('scheduled','retry','paused'):
-            with Mail(self.account(j['account'])) as m:
-                _,raw=m.scheduled(id); stored=digest(raw)==j['hash']
-        return {'id':j['id'],'status':j['status'],'due':j['due'],'stored':stored}
-    def discard(self,id):
-        j=self.one('SELECT * FROM jobs WHERE id=? AND client_key IS NOT NULL',(id,))
-        if j['status'] not in ('scheduled','retry','paused'): raise Problem('Job not actionable; manual review required')
-        self.status(id,'editing','Delivery blocked')
-        try:
-            with Mail(self.account(j['account'])) as m:
-                uid,raw=m.scheduled(id)
-                if digest(raw)!=j['hash']: raise Ambiguous('Changed copy')
-                m.delete(uid)
-        except Missing: pass
-        except Exception: self.status(id,'attention','Cancel from Apple Mail interrupted; check Scheduled folder'); raise
-        self.release(id,'Cancelled from Apple Mail')
-    def retract(self,j):
-        with Mail(self.account(j['account'])) as m:
-            try: uid,_=m.scheduled(j['id'])
-            except Missing: pass
-            else: m.delete(uid)
-        self.release(j['id'],'Superseded by a retry from Apple Mail')
+            try: found=m.with_header(a['remind_folder'],'X-Macos-Native-Remind-At')
+            except Problem: return
+            source_validity=m.select(a['remind_folder'])
+            for uid,_,raw in found:
+                if PAUSE_REQUESTED.is_set(): break
+                msg=parse(raw); at=header_time(msg,'X-Macos-Native-Remind-At')
+                back_values=msg.get_all('X-Macos-Native-Remind-Back',[])
+                mid=str(msg.get('Message-ID',''))
+                if at is None or at>now()*1000 or len(back_values)!=1 or not mid: continue
+                encoded=str(back_values[0]).strip()
+                if not encoded.isascii() or '%' in re.sub(r'%[0-9A-Fa-f]{2}','',encoded): continue
+                try: back=unquote(encoded,errors='strict')
+                except UnicodeError: continue
+                if not back or any(c in back for c in '\r\n\0'): continue
+                if back in (a['drafts'],a['sent'],'Scheduled',a['remind_folder']): continue
+                if self.rows('SELECT status FROM reminders WHERE account=? AND mid=? AND at=?',(aid,mid,at)): continue
+                self.db.execute("INSERT INTO reminders(account,mid,at,status) VALUES(?,?,?,'staging')",(aid,mid,at))
+                try:
+                    if m.find(back,'Message-ID',mid,scan_all=True): raise Ambiguous('Matching message already in return folder')
+                    restored=reminder_content(raw)
+                    m.append(back,restored)
+                    copies=m.find(back,'Message-ID',mid,scan_all=True)
+                    if len(copies)!=1: raise Ambiguous('Returned copy missing or duplicated')
+                    check_stored(restored,copies[0][1])
+                    if parse(copies[0][1]).get_all('X-Macos-Native-Remind-At') or parse(copies[0][1]).get_all('X-Macos-Native-Remind-Back'): raise Ambiguous('Reminder headers remained on returned copy')
+                    m.select(back); m.mark_unread(copies[0][0])
+                    if m.select(a['remind_folder'])!=source_validity: raise Ambiguous('Remind Me mailbox changed during return')
+                    if m.fetch_in(a['remind_folder'],uid)!=raw: raise Ambiguous('Reminder changed during return')
+                    m.delete_in(a['remind_folder'],uid)
+                    self.db.execute("UPDATE reminders SET status='returned',note='Returned unread' WHERE account=? AND mid=? AND at=?",(aid,mid,at))
+                except Exception as e:
+                    self.db.execute("UPDATE reminders SET status='attention',note=? WHERE account=? AND mid=? AND at=?",(str(e)[:160],aid,mid,at))
     def release(self,id,note):
-        # Frees Message-ID and compose session so the same message can be sent normally or rescheduled.
+        # Free Message-ID so a cancelled message can be scheduled again.
         self.db.execute("UPDATE jobs SET status='cancelled',note=?,mid='cancelled:'||id||':'||mid,client_key=NULL WHERE id=?",(note,id))

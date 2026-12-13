@@ -5,7 +5,6 @@ import logging
 import socket
 STORE=Store()
 HTML=Path(__file__).with_name('index.html').read_bytes()
-MAX_DEVICE_BODY=48*1024*1024
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def reply(self,status,body,typ='application/json'):
@@ -37,7 +36,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503, {'error': 'Invalid access mode'})
         if self.command=='GET' and path=='/': return self.reply(200,HTML,'text/html; charset=utf-8')
         if self.command=='GET' and path=='/health': return self.reply(200,{'ok':True})
-        if path.startswith('/device/v1/'): return self.device_route(path)
         # Umbrel authenticates all traffic at app_proxy; the backend is not published.
         # Standalone is loopback-only (local trusted users). Require a non-simple
         # same-origin browser request for API access, no CORS support.
@@ -57,15 +55,12 @@ class Handler(BaseHTTPRequestHandler):
             p=json.loads(self.rfile.read(length) or b'{}')
         if self.command=='POST' and path=='/api/settings' and p.get('key')=='suspended' and p.get('value') is True: PAUSE_REQUESTED.set()
         with LOCK:
-            if path=='/api/status' and self.command=='GET': result={'accounts':STORE.accounts(),'jobs':STORE.rows('SELECT * FROM jobs ORDER BY due DESC'),'suspended':STORE.setting('suspended'),'live':STORE.setting('live')}
+            if path=='/api/status' and self.command=='GET': result={'accounts':STORE.accounts(),'jobs':STORE.rows('SELECT * FROM jobs ORDER BY due DESC'),'reminders':STORE.rows('SELECT * FROM reminders ORDER BY at DESC LIMIT 100'),'suspended':STORE.setting('suspended'),'live':STORE.setting('live')}
             elif self.command=='POST' and path=='/api/account/test': result=STORE.test_account(p)
             elif self.command=='POST' and path=='/api/account': result={'id':STORE.save_account(p)}
             elif self.command=='POST' and path=='/api/account/pause': STORE.db.execute('UPDATE accounts SET paused=? WHERE id=?',(int(bool(p['paused'])),p['id'])); result={'ok':True}
             elif self.command=='POST' and path=='/api/drafts': result=STORE.drafts(p['account'])
             elif self.command=='POST' and path=='/api/schedule': result={'id':STORE.schedule(p['account'],int(p['uid']),int(p['validity']),int(p['due']),p['hash'])}
-            elif path=='/api/devices' and self.command=='GET': result=STORE.devices()
-            elif self.command=='POST' and path=='/api/devices/pair': result={'token':STORE.pair(p.get('name'))}
-            elif self.command=='POST' and path=='/api/devices/revoke': STORE.revoke(p['id']); result={'ok':True}
             elif self.command=='POST' and path=='/api/action': STORE.action(p['id'],p['action'],p.get('due')); result={'ok':True}
             elif self.command=='POST' and path=='/api/settings':
                 k=p['key']; v=p['value']
@@ -76,25 +71,6 @@ class Handler(BaseHTTPRequestHandler):
                 result={'ok':True}
             else: return self.reply(404,{'error':'Not found'})
         self.reply(200,result)
-    def device_route(self,path):
-        # Bearer-authenticated API for the Apple Mail extension. Umbrel's app_proxy
-        # whitelists /device/v1/* only; the pairing token is the sole credential here.
-        auth=self.headers.get('Authorization','')
-        with LOCK: device=STORE.device(auth[7:].strip()) if auth.startswith('Bearer ') else None
-        if not device: return self.reply(401,{'error':'Pairing code rejected. Pair Apple Mail again from the Scheduled dashboard.'})
-        p={}
-        if self.command=='POST':
-            if self.headers.get('Content-Type','').split(';')[0].strip()!='application/json': return self.reply(415,{'error':'JSON required'})
-            length=int(self.headers.get('Content-Length','0'))
-            if length>MAX_DEVICE_BODY: return self.reply(413,{'error':'Message too large for Scheduled (limit about 35 MB)'})
-            p=json.loads(self.rfile.read(length) or b'{}')
-        with LOCK:
-            if self.command=='GET' and path=='/device/v1/status': result={'accounts':[{k:a.get(k) for k in ('id','name','email','aliases','paused')} for a in STORE.accounts()],'suspended':STORE.setting('suspended'),'live':STORE.setting('live')}
-            elif self.command=='POST' and path=='/device/v1/schedule': result=STORE.ingest(p)
-            elif self.command=='POST' and path=='/device/v1/job': result=STORE.device_job(str(p['id']))
-            elif self.command=='POST' and path=='/device/v1/cancel': STORE.discard(str(p['id'])); result={'ok':True}
-            else: return self.reply(404,{'error':'Not found'})
-        self.reply(200,result)
     def handle_request(self):
         try: self.route()
         except Problem as e: self.reply(400,{'error':str(e)})
@@ -102,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET=handle_request; do_POST=handle_request
 
 def loop():
-    last_reconcile=0; last_drafts=0
+    last_reconcile=0; last_drafts=0; last_reminders=0
     while True:
         try:
             if time.monotonic()-last_reconcile>=60:
@@ -110,6 +86,8 @@ def loop():
             STORE.tick()
             if time.monotonic()-last_drafts>=30:
                 STORE.scan_drafts(); last_drafts=time.monotonic()
+            if time.monotonic()-last_reminders>=30:
+                STORE.scan_reminders(); last_reminders=time.monotonic()
         except Exception: logging.warning('Scheduler cycle failed; no blind retry')
         time.sleep(15)
 if __name__=='__main__':
