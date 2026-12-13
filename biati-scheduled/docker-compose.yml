@@ -1,6 +1,6 @@
 version: "3.7"
 
-x-scheduled-image: &scheduled-image ghcr.io/biati-digital/scheduled:0.2.3@sha256:bf7dd1e572f415118f2d51a2624ea56933dc7430869daec465344337b20ba663
+x-scheduled-image: &scheduled-image ghcr.io/biati-digital/scheduled:0.3.0@sha256:16e354f7419c7e03e2a2f5c43d05f3b1ccff81a9398569e7693239e1507faaad
 
 services:
   app_proxy:
@@ -17,7 +17,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     cap_add: [CHOWN, FOWNER]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     command: ["install", "-d", "-m", "0700", "-o", "1000", "-g", "1000", "/data", "/secrets"]
     volumes:
       - ${APP_DATA_DIR}/data/db:/data
@@ -39,7 +39,7 @@ services:
       - ${APP_DATA_DIR}/data/db:/data
       - ${APP_DATA_DIR}/data/secrets:/secrets
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:47821/health', timeout=3)"]
       interval: 30s

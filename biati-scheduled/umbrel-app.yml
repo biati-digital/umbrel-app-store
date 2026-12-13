@@ -4,18 +4,17 @@ storage:
   dataRoot: data
 category: automation
 name: Scheduled
-version: "0.2.3"
-tagline: Schedule email from Apple Mail or synchronized drafts
+version: "0.3.0"
+tagline: Schedule Thunderbird email and return reminders
 description: >-
-  Schedule email on your Umbrel using IMAP and SMTP. Pair the Scheduled
-  extension for Apple Mail once, then schedule any message from the clock
-  button in Mail's compose window. Scheduled starts suspended with live
-  delivery disabled. Keep Umbrel login enabled.
+  Send Thunderbird drafts scheduled for later through IMAP and SMTP, and
+  return due Remind Me messages to their original folder as unread. Scheduled
+  starts suspended with live delivery disabled. Keep Umbrel login enabled.
 releaseNotes: >-
-  Sends Thunderbird drafts scheduled with halo.spaces "Send Later" straight
-  from Drafts: when a draft's X-Halo-Send-At time arrives, Scheduled sends
-  it over SMTP, files it in Sent and removes the draft. Turn off the Send
-  Later check in halo.spaces so Thunderbird does not send it too.
+  Supports X-Macos-Native-Send-At and Remind Me headers from macos-native.
+  Due reminders return to their original folder as unread. Configure the
+  Remind Me mailbox and turn off the corresponding checks in macos-native
+  when Scheduled handles them.
 developer: Biati Digital
 website: https://github.com/biati-digital/umbrel-app-store#scheduled
 repo: https://github.com/biati-digital/umbrel-app-store/tree/master/sources/scheduled
